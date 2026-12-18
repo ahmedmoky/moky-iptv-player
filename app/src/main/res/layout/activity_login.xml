@@ -1,0 +1,86 @@
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/bg">
+
+    <LinearLayout
+        android:layout_width="600dp"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:orientation="vertical"
+        android:padding="40dp">
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layoutDirection="ltr"
+            android:orientation="horizontal">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="MOKY"
+                android:textColor="@color/accent"
+                android:textSize="48sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text=" IPTV"
+                android:textColor="#FFFFFF"
+                android:textSize="48sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/subtitle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:textColor="@color/muted"
+            android:textSize="18sp" />
+
+        <EditText
+            android:id="@+id/server"
+            style="@style/TvField"
+            android:inputType="textUri"
+            android:textDirection="ltr" />
+
+        <EditText
+            android:id="@+id/user"
+            style="@style/TvField"
+            android:inputType="text"
+            android:textDirection="ltr" />
+
+        <EditText
+            android:id="@+id/pass"
+            style="@style/TvField"
+            android:imeOptions="actionDone"
+            android:inputType="textPassword"
+            android:textDirection="ltr" />
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/go"
+                style="@style/TvButton" />
+
+            <Button
+                android:id="@+id/lang"
+                style="@style/TvButton" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:textColor="#FFB3B3"
+            android:textSize="16sp" />
+    </LinearLayout>
+</ScrollView>

@@ -1,0 +1,9 @@
+build/
+.gradle/
+.idea/
+.kotlin/
+*.iml
+*.apk
+*.log
+local.properties
+tmdb.key
