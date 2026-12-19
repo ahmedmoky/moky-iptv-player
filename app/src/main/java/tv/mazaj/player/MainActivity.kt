@@ -106,7 +106,10 @@ fun App(act: Activity) {
     val cached = remember { Repo.hasCache(act) }
     if (cached) LaunchedEffect(Unit) {
         val fresh = Repo.cacheFresh(act)
-        if (Repo.catalogs.value.size < 3) runCatching { Repo.load(act, network = false) }
+        if (Repo.catalogs.value.size < 3) {
+            val ok = runCatching { Repo.load(act, network = false) }.isSuccess
+            if (!ok) runCatching { Repo.load(act, network = true) }
+        }
         if (!fresh) runCatching { Repo.load(act, network = true) }
     }
     if (cats.size < 3 && !cached) Loading(act) else Shell(act)
@@ -122,7 +125,7 @@ fun Loading(act: Activity) {
     LaunchedEffect(attempt) {
         error = null
         try {
-            Repo.load(act, network = false) { s -> steps = steps + s; done++ }
+            Repo.load(act, network = false) { s -> act.runOnUiThread { steps = steps + s; done++ } }
         } catch (e: Exception) {
             error = e.message ?: e.javaClass.simpleName
         }
@@ -279,12 +282,20 @@ private data class HomeRow(val title: String, val items: List<Media>, val wide: 
 fun HomeScreen(act: Activity, prefs: Prefs) {
     val cats by Repo.catalogs.collectAsState()
     var version by remember { mutableIntStateOf(0) }
-    val featured = remember(cats.size) {
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    androidx.compose.runtime.DisposableEffect(owner) {
+        val obs = androidx.lifecycle.LifecycleEventObserver { _, e -> if (e == androidx.lifecycle.Lifecycle.Event.ON_RESUME) version++ }
+        owner.lifecycle.addObserver(obs)
+        onDispose { owner.lifecycle.removeObserver(obs) }
+    }
+    val featured = remember(cats[Kind.MOVIE]?.items, cats[Kind.SERIES]?.items) {
         (Repo.recent(Kind.MOVIE, 8) + Repo.recent(Kind.SERIES, 6)).filter { it.image != null }.shuffled().take(8)
     }
     val rows = remember(cats, version) {
         val favs = prefs.favorites()
+        val cont = prefs.continueList()
         listOf(
+            HomeRow(tr("متابعة المشاهدة", "Continue watching"), cont, wide = true),
             HomeRow(tr("قنواتي المفضلة", "Favorite channels"), favs.filter { it.kind == Kind.LIVE }, channels = true),
             HomeRow(tr("أُضيف حديثاً — أفلام", "Recently added movies"), Repo.recent(Kind.MOVIE)),
             HomeRow(tr("أُضيف حديثاً — مسلسلات", "Recently added series"), Repo.recent(Kind.SERIES)),
@@ -292,6 +303,10 @@ fun HomeScreen(act: Activity, prefs: Prefs) {
             HomeRow(tr("الأعلى تقييماً — أفلام", "Top rated movies"), Repo.topRated(Kind.MOVIE)),
             HomeRow(tr("الأعلى تقييماً — مسلسلات", "Top rated series"), Repo.topRated(Kind.SERIES)),
         ).filter { it.items.isNotEmpty() }
+    }
+    LaunchedEffect(rows) {
+        val top = rows.filter { !it.channels }.take(3).flatMap { it.items.take(8) }
+        preloadPosters(act, top)
     }
     var hero by remember { mutableIntStateOf(0) }
     var focused by remember { mutableStateOf<Media?>(null) }
@@ -332,10 +347,10 @@ fun HomeScreen(act: Activity, prefs: Prefs) {
         val loader = coil.Coil.imageLoader(act)
         listOfNotNull(featured.getOrNull(hero), featured.getOrNull((hero + 1) % featured.size.coerceAtLeast(1))).distinct().forEach { f ->
             if (art[f.key] == null) Tmdb.backdrop(f)?.let { url ->
-                // Only to have the file on disk: decoded at screen size and not kept in memory (the originals are 4K).
+                // Decode at 720p RGB_565 (~1.8 MB) into memory + disk so hero switches are instantaneous.
                 loader.execute(
-                    coil.request.ImageRequest.Builder(act).data(url).size(1920, 1080)
-                        .memoryCachePolicy(coil.request.CachePolicy.DISABLED).build(),
+                    coil.request.ImageRequest.Builder(act).data(url).size(1280, 720)
+                        .precision(coil.size.Precision.INEXACT).build(),
                 )
                 art[f.key] = url
             }
@@ -392,7 +407,14 @@ fun HomeScreen(act: Activity, prefs: Prefs) {
                         PillButton(
                             tr("شاهد الآن", "Watch now"), Modifier.focusRequester(firstFocus),
                             icon = Icons.Filled.PlayArrow, primary = true,
-                        ) { m?.let { if (it.kind == Kind.MOVIE && !prefs.locked) Nav.play(act, it, resume = true) else Nav.open(act, it) } }
+                        ) {
+                            m?.let {
+                                if (it.kind == Kind.MOVIE && !prefs.locked) {
+                                    Nav.markAllowed(it.key)
+                                    Nav.play(act, it, resume = true)
+                                } else Nav.open(act, it)
+                            }
+                        }
                         PillButton(tr("التفاصيل", "More info"), icon = Icons.Filled.Info) { m?.let { Nav.open(act, it) } }
                         val fav = m != null && prefs.isFav(m)
                         PillButton(

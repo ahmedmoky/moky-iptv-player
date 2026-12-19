@@ -64,6 +64,12 @@ private fun hm(ms: Long) = SimpleDateFormat("h:mm a", Locale(if (Lang.ar) "ar" e
 fun LiveScreen(act: Activity, prefs: Prefs) {
     val cats by Repo.catalogs.collectAsState()
     var favTick by remember { androidx.compose.runtime.mutableIntStateOf(0) }
+    val owner = LocalLifecycleOwner.current
+    DisposableEffect(owner) {
+        val obs = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) favTick++ }
+        owner.lifecycle.addObserver(obs)
+        onDispose { owner.lifecycle.removeObserver(obs) }
+    }
     val categories = remember(cats, favTick) {
         val favCats = prefs.favCats()
         val all = Repo.categories(Kind.LIVE)
@@ -75,11 +81,13 @@ fun LiveScreen(act: Activity, prefs: Prefs) {
         mutableStateOf(if (prefs.favorites().any { it.kind == Kind.LIVE }) CAT_FAV else CAT_ALL)
     }
     var pending by remember { mutableStateOf(selected) }
-    val channels = remember(cats, selected) { categoryItems(Kind.LIVE, selected, prefs).sortedBy { it.num.takeIf { n -> n > 0 } ?: Int.MAX_VALUE } }
+    val channels = remember(cats, selected, favTick) { categoryItems(Kind.LIVE, selected, prefs).sortedBy { it.num.takeIf { n -> n > 0 } ?: Int.MAX_VALUE } }
     var focused by remember { mutableStateOf<Media?>(null) }
     var previewing by remember { mutableStateOf<Media?>(null) }
+    var previewPlayer by remember { mutableStateOf<androidx.media3.exoplayer.ExoPlayer?>(null) }
     val now = remember { mutableStateMapOf<String, Epg?>() }
     var schedule by remember { mutableStateOf<List<Epg>>(emptyList()) }
+    var scheduleKey by remember { mutableStateOf<String?>(null) }
     val firstCat = remember { FocusRequester() }
     val listState = rememberLazyListState()
 
@@ -92,14 +100,20 @@ fun LiveScreen(act: Activity, prefs: Prefs) {
     }
     LaunchedEffect(Unit) { delay(250); runCatching { firstCat.requestFocus() } }
 
-    // What is on now for the focused channel (cached), and the day's schedule.
-    LaunchedEffect(focused?.key) {
-        val m = focused ?: return@LaunchedEffect
+    // What is on now for the focused (or previewed) channel, with XMLTV fallback.
+    val infoChannel = focused ?: previewing
+    LaunchedEffect(infoChannel?.key) {
+        val m = infoChannel ?: return@LaunchedEffect
         delay(350)
-        val list = runCatching { withContext(Dispatchers.IO) { Repo.api.epg(m.id, false) } }.getOrDefault(emptyList())
+        var list = runCatching { withContext(Dispatchers.IO) { Repo.api.epg(m.id, false) } }.getOrDefault(emptyList())
+        if (list.isEmpty()) {
+            runCatching { Xmltv.load(act) }
+            list = Xmltv.forChannel(m)
+        }
         val t = System.currentTimeMillis()
         now[m.key] = list.firstOrNull { t in it.start until it.end }
         schedule = list
+        scheduleKey = m.key
     }
 
     Row(Modifier.fillMaxSize()) {
@@ -144,23 +158,27 @@ fun LiveScreen(act: Activity, prefs: Prefs) {
                         onFocus = { focused = m },
                         onLongClick = {
                             val on = prefs.toggleFav(m)
+                            favTick++
                             toast(act, if (on) tr("أُضيفت للمفضلة", "Added to Favorites") else tr("أُزيلت من المفضلة", "Removed from Favorites"))
                         },
                     ) {
-                        // Full screen: the preview lets go of its stream first, so the player has the connection to itself
-                        // (many subscriptions allow one) and the channel starts at once.
-                        if (previewing?.key == m.key) { previewing = null; Nav.open(act, m, channels) } else previewing = m
+                        // Full screen: stop the preview stream synchronously first, so the player gets the single connection immediately.
+                        if (previewing?.key == m.key) {
+                            previewPlayer?.stop()
+                            previewing = null
+                            Nav.open(act, m, channels)
+                        } else previewing = m
                     }
                 }
             }
         }
         // Preview / schedule
         Column(Modifier.weight(1f).fillMaxHeight().padding(horizontal = 26.dp, vertical = 28.dp)) {
-            val m = previewing ?: focused
+            val m = infoChannel
             run {
                 Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(RoundedCornerShape(12.dp)).background(Color.Black)) {
                     val p = previewing
-                    if (p != null) Preview(act, prefs, p)
+                    if (p != null) Preview(act, prefs, p) { previewPlayer = it }
                     else Text(
                         tr("اضغط OK على قناة لمعاينتها، ومرة ثانية لملء الشاشة", "Press OK on a channel to preview, again for full screen"),
                         color = C.muted, fontSize = 15.sp, modifier = Modifier.align(Alignment.Center).padding(20.dp),
@@ -175,7 +193,7 @@ fun LiveScreen(act: Activity, prefs: Prefs) {
                     Text(m.name, color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Gap(h = 10.dp)
-                val list = if (focused?.key == m.key) schedule else emptyList()
+                val list = if (scheduleKey == m.key) schedule else emptyList()
                 val t = System.currentTimeMillis()
                 val upcoming = list.filter { it.end > t }.take(5)
                 if (upcoming.isEmpty()) Text(tr("لا يوجد دليل برامج لهذه القناة", "No guide data for this channel"), color = C.muted, fontSize = 16.sp)
@@ -252,9 +270,10 @@ private fun ChannelItem(
 
 /** Small live player in the side panel, released when the channel changes or the screen closes. */
 @Composable
-private fun Preview(act: Activity, prefs: Prefs, m: Media) {
+private fun Preview(act: Activity, prefs: Prefs, m: Media, onPlayer: (androidx.media3.exoplayer.ExoPlayer?) -> Unit) {
     val player = remember { PlayerFactory.create(act, prefs, quick = true) }
     LaunchedEffect(m.key) {
+        onPlayer(player)
         player.setMediaItem(PlayerFactory.item(Repo.url(m, prefs)))
         player.prepare()
         player.playWhenReady = true
@@ -263,11 +282,12 @@ private fun Preview(act: Activity, prefs: Prefs, m: Media) {
     DisposableEffect(owner) {
         val obs = LifecycleEventObserver { _, e ->
             if (e == Lifecycle.Event.ON_STOP) player.stop()
-            if (e == Lifecycle.Event.ON_START) { player.seekToDefaultPosition(); player.prepare(); player.playWhenReady = true }
+            if (e == Lifecycle.Event.ON_START && player.mediaItemCount > 0) { player.seekToDefaultPosition(); player.prepare(); player.playWhenReady = true }
         }
         owner.lifecycle.addObserver(obs)
         onDispose {
             owner.lifecycle.removeObserver(obs)
+            onPlayer(null)
             player.release()
         }
     }

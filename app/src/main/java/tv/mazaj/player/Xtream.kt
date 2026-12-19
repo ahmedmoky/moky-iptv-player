@@ -22,23 +22,86 @@ private val YEAR = Regex("\\b(19[3-9]\\d|20[0-4]\\d)\\b")
 data class Account(val user: String, val expires: String, val maxConnections: String, val active: String, val status: String)
 
 /** Client for the Xtream Codes player API (player_api.php). */
-class Xtream(server: String, private val user: String, private val pass: String) {
-    val base: String = normalize(server)
+class Xtream(
+    servers: List<String>,
+    private val user: String,
+    private val pass: String,
+    private val onSwitch: (String) -> Unit = {},
+    current: String = "",
+) {
+    constructor(server: String, user: String, pass: String) : this(listOf(server), user, pass)
 
-    val http: OkHttpClient = OkHttpClient.Builder()
+    /** Every host of the subscription; [base] is the one in use, the others are tried when it fails. */
+    val hosts: List<String> = servers.mapNotNull { runCatching { normalize(it) }.getOrNull() }.distinct()
+        .ifEmpty { listOf(normalize(servers.firstOrNull().orEmpty())) }
+    @Volatile var base: String = runCatching { normalize(current) }.getOrNull()?.takeIf { it in hosts } ?: hosts.first(); private set
+
+    /** Runs [block] on the host in use; on a network or server error, on the other hosts in turn (the first that works stays). */
+    private fun <T> failover(block: (String) -> T): T {
+        val start = base
+        try {
+            return block(start)
+        } catch (e: IOException) {
+            if (hosts.size < 2) throw e
+            var last: IOException = e
+            for (h in hosts) {
+                if (h == start) continue
+                try {
+                    val r = block(h)
+                    switchTo(h)
+                    return r
+                } catch (x: IOException) { last = x }
+            }
+            throw last
+        }
+    }
+
+    fun switchTo(h: String) {
+        if (h == base || h !in hosts) return
+        android.util.Log.i("Moky", "host switched to #${hosts.indexOf(h) + 1} of ${hosts.size}")
+        base = h
+        onSwitch(h)
+    }
+
+    private val probeHttp: OkHttpClient by lazy {
+        Http.client.newBuilder().connectTimeout(6, TimeUnit.SECONDS).readTimeout(8, TimeUnit.SECONDS).callTimeout(10, TimeUnit.SECONDS).build()
+    }
+
+    /** Milliseconds for [host] to answer a sign-in check with this account, or -1 when it does not work. */
+    fun probe(host: String): Long = runCatching {
+        val h = normalize(host)
+        val url = "$h/player_api.php".toHttpUrl().newBuilder()
+            .addQueryParameter("username", user).addQueryParameter("password", pass).build()
+        val t = System.currentTimeMillis()
+        probeHttp.newCall(Request.Builder().url(url).header("User-Agent", UA).build()).execute().use { r ->
+            if (!r.isSuccessful) return@runCatching -1L
+            val o = JSONObject(r.body?.string().orEmpty())
+            if (o.optJSONObject("user_info")?.s("auth") != "1") return@runCatching -1L
+        }
+        System.currentTimeMillis() - t
+    }.getOrDefault(-1L)
+
+    /** Checks the host in use and, if it does not answer, moves to the first other host that does. Null if none works. */
+    fun pickWorking(): String? {
+        if (probe(base) >= 0) return base
+        for (h in hosts) if (h != base && probe(h) >= 0) { switchTo(h); return h }
+        return null
+    }
+
+    val http: OkHttpClient = Http.client.newBuilder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .build()
 
-    fun raw(vararg q: Pair<String, String>): String {
-        val b = "$base/player_api.php".toHttpUrl().newBuilder()
+    fun raw(vararg q: Pair<String, String>): String = failover { host ->
+        val b = "$host/player_api.php".toHttpUrl().newBuilder()
             .addQueryParameter("username", user)
             .addQueryParameter("password", pass)
         q.forEach { b.addQueryParameter(it.first, it.second) }
         val req = Request.Builder().url(b.build()).header("User-Agent", UA).build()
         http.newCall(req).execute().use { r ->
             if (!r.isSuccessful) throw IOException("HTTP ${r.code}")
-            return r.body?.string() ?: ""
+            r.body?.string() ?: ""
         }
     }
 
@@ -52,7 +115,7 @@ class Xtream(server: String, private val user: String, private val pass: String)
             ?: throw IOException(tr("هذا العنوان ليس سيرفر Xtream", "This address is not an Xtream server"))
         if (ui.s("auth") != "1") throw IOException(tr("اسم المستخدم أو كلمة السر غير صحيحة", "Wrong username or password"))
         val exp = ui.s("exp_date").toLongOrNull()
-        val expText = if (exp == null) tr("غير محدد", "Unlimited")
+        val expText = if (exp == null || exp <= 0L) tr("غير محدد", "Unlimited")
         else SimpleDateFormat("yyyy/MM/dd", Locale.US).format(Date(exp * 1000))
         return Account(ui.s("username"), expText, ui.s("max_connections"), ui.s("active_cons"), ui.s("status"))
     }
@@ -68,20 +131,27 @@ class Xtream(server: String, private val user: String, private val pass: String)
         val action = when (kind) {
             Kind.LIVE -> "get_live_streams"; Kind.MOVIE -> "get_vod_streams"; else -> "get_series"
         }
-        val url = "$base/player_api.php".toHttpUrl().newBuilder()
+        failover { host -> downloadStreamsFrom(host, action, file) }
+    }
+
+    private fun downloadStreamsFrom(host: String, action: String, file: java.io.File) {
+        val url = "$host/player_api.php".toHttpUrl().newBuilder()
             .addQueryParameter("username", user).addQueryParameter("password", pass)
             .addQueryParameter("action", action).build()
         http.newCall(Request.Builder().url(url).header("User-Agent", UA).build()).execute().use { r ->
             if (!r.isSuccessful) throw IOException("HTTP ${r.code}")
             val tmp = java.io.File(file.path + ".part")
             r.body!!.byteStream().use { input -> tmp.outputStream().use { input.copyTo(it, 256 * 1024) } }
-            tmp.renameTo(file)
+            if (!tmp.renameTo(file)) { file.delete(); if (!tmp.renameTo(file)) tmp.delete() }
         }
     }
 
     fun parseCategories(json: String): List<Category> {
         val a = arr(json)
-        return (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { Category(it.s("category_id"), it.s("category_name")) }
+        return (0 until a.length()).mapNotNull { a.optJSONObject(it) }
+            .map { Category(it.s("category_id"), it.s("category_name")) }
+            .filter { it.id.isNotEmpty() }
+            .distinctBy { it.id }
     }
 
     private val wanted = setOf(
@@ -93,6 +163,7 @@ class Xtream(server: String, private val user: String, private val pass: String)
     /** Streaming parse: fast and light on a TV with little memory. */
     fun parseStreams(kind: Kind, reader: java.io.Reader): List<Media> {
         val out = ArrayList<Media>(8192)
+        val seen = HashSet<String>(8192)
         android.util.JsonReader(reader.buffered(256 * 1024)).use { jr ->
             jr.isLenient = true
             if (jr.peek() != android.util.JsonToken.BEGIN_ARRAY) return out
@@ -108,7 +179,8 @@ class Xtream(server: String, private val user: String, private val pass: String)
                     when (jr.peek()) {
                         android.util.JsonToken.STRING, android.util.JsonToken.NUMBER ->
                             if (k in wanted) o[k] = jr.nextString().trim() else jr.skipValue()
-                        android.util.JsonToken.BOOLEAN -> o[k] = jr.nextBoolean().toString()
+                        android.util.JsonToken.BOOLEAN ->
+                            if (k in wanted) o[k] = jr.nextBoolean().toString() else jr.skipValue()
                         android.util.JsonToken.BEGIN_ARRAY -> if (k == "backdrop_path") {
                             jr.beginArray()
                             while (jr.hasNext()) {
@@ -120,7 +192,8 @@ class Xtream(server: String, private val user: String, private val pass: String)
                     }
                 }
                 jr.endObject()
-                out += build(kind, o, backdrop?.takeIf { it.isNotBlank() })
+                val m = build(kind, o, backdrop?.takeIf { it.isNotBlank() })
+                if (m.id.isNotEmpty() && seen.add(m.id)) out += m
             }
         }
         return out
@@ -249,8 +322,10 @@ class Xtream(server: String, private val user: String, private val pass: String)
     }
 
     /** The whole programme guide (XMLTV) for every channel that has one: a single small file. */
-    fun downloadXmltv(dest: java.io.File) {
-        val url = "$base/xmltv.php".toHttpUrl().newBuilder()
+    fun downloadXmltv(dest: java.io.File) = failover { host -> downloadXmltvFrom(host, dest) }
+
+    private fun downloadXmltvFrom(host: String, dest: java.io.File) {
+        val url = "$host/xmltv.php".toHttpUrl().newBuilder()
             .addQueryParameter("username", user).addQueryParameter("password", pass).build()
         val req = Request.Builder().url(url).header("User-Agent", UA).build()
         val tmp = java.io.File(dest.path + ".tmp")
@@ -258,7 +333,7 @@ class Xtream(server: String, private val user: String, private val pass: String)
             if (!r.isSuccessful) throw IOException("HTTP ${r.code}")
             r.body!!.byteStream().use { i -> tmp.outputStream().use { o -> i.copyTo(o) } }
         }
-        tmp.renameTo(dest)
+        if (!tmp.renameTo(dest)) { dest.delete(); if (!tmp.renameTo(dest)) tmp.delete() }
     }
 
     private fun b64(s: String) = try {
@@ -267,16 +342,30 @@ class Xtream(server: String, private val user: String, private val pass: String)
         s
     }
 
-    fun liveUrl(id: String, hls: Boolean) = "$base/live/$user/$pass/$id.${if (hls) "m3u8" else "ts"}"
-    fun movieUrl(id: String, ext: String) = "$base/movie/$user/$pass/$id.$ext"
-    fun episodeUrl(id: String, ext: String) = "$base/series/$user/$pass/$id.$ext"
+    private fun streamUrl(section: String, file: String): String = base.toHttpUrl().newBuilder()
+        .addPathSegment(section)
+        .addPathSegment(user)
+        .addPathSegment(pass)
+        .addPathSegment(file)
+        .build().toString()
+
+    fun liveUrl(id: String, hls: Boolean) = streamUrl("live", "$id.${if (hls) "m3u8" else "ts"}")
+    fun movieUrl(id: String, ext: String) = streamUrl("movie", "$id.${ext.ifBlank { "mp4" }}")
+    fun episodeUrl(id: String, ext: String) = streamUrl("series", "$id.${ext.ifBlank { "mp4" }}")
 
     companion object {
-        /** Accepts «host:port», «http://host:port/» or a full get.php link; keeps scheme://host:port. */
+        /** Accepts «host:port», «http://host:port/» or a full get.php link; keeps scheme://host[:port][/subpath]. */
         fun normalize(input: String): String {
             val t = input.trim().let { if (it.contains("://")) it else "http://$it" }
             val u = t.toHttpUrlOrNull() ?: throw IOException(tr("عنوان السيرفر غير صحيح", "Invalid server address"))
-            return "${u.scheme}://${u.host}:${u.port}"
+            val host = if (u.host.contains(':')) "[${u.host}]" else u.host
+            val defaultPort = (u.scheme == "http" && u.port == 80) || (u.scheme == "https" && u.port == 443)
+            val portPart = if (defaultPort) "" else ":${u.port}"
+            val segs = u.pathSegments.filter { it.isNotEmpty() }.let { s ->
+                if (s.lastOrNull()?.endsWith(".php", ignoreCase = true) == true) s.dropLast(1) else s
+            }
+            val path = if (segs.isEmpty()) "" else "/" + segs.joinToString("/")
+            return "${u.scheme}://$host$portPart$path"
         }
     }
 }

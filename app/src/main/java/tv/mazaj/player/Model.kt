@@ -111,7 +111,12 @@ class Prefs(ctx: Context) {
         }
     }
 
+    /** The host in use now (the first that answered). */
     var server: String get() = str("server"); set(v) = put("server", v)
+    /** Every host of the subscription, in the order they are tried; the app switches to the next when one fails. */
+    var hosts: List<String>
+        get() = str("hosts").split('\n').map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { listOfNotNull(server.ifEmpty { null }) }
+        set(v) = put("hosts", v.map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString("\n"))
     var user: String get() = str("user"); set(v) = put("user", v)
     var pass: String get() = str("pass"); set(v) = put("pass", v)
     var expires: String get() = str("expires"); set(v) = put("expires", v)
@@ -170,14 +175,19 @@ class Prefs(ctx: Context) {
         val a = JSONArray()
         l.forEach { a.put(it.toJson()) }
         put(k, a.toString())
+        synchronized(cacheLock) { listCache[k] = l.toList() }
     }
 
-    fun favorites() = list("favs")
-    fun isFav(m: Media) = favorites().any { it.key == m.key }
+    private fun cachedList(k: String): List<Media> = synchronized(cacheLock) {
+        listCache[k] ?: list(k).also { listCache[k] = it }
+    }
+
+    fun favorites(): List<Media> = cachedList("favs")
+    fun isFav(m: Media): Boolean = favorites().any { it.key == m.key }
 
     /** Returns true when the item is now a favourite. */
     fun toggleFav(m: Media): Boolean {
-        val l = favorites()
+        val l = favorites().toMutableList()
         val had = l.removeAll { it.key == m.key }
         if (!had) l.add(0, m)
         saveList("favs", l)
@@ -193,7 +203,7 @@ class Prefs(ctx: Context) {
     fun watched(m: Media) = p.getBoolean("seen_${m.key}", false)
 
     fun savePosition(m: Media, pos: Long, dur: Long) {
-        val l = list("continue")
+        val l = continueList().toMutableList()
         l.removeAll { it.key == m.key || (m.seriesId.isNotEmpty() && it.seriesId == m.seriesId) }
         val done = dur > 0 && pos > dur * 0.95
         if (!done && pos > 30_000) l.add(0, m)
@@ -201,21 +211,36 @@ class Prefs(ctx: Context) {
         saveList("continue", l.take(30))
     }
 
-    fun continueList() = list("continue")
+    fun continueList(): List<Media> = cachedList("continue")
 
-    fun recentLive() = list("recent_live")
+    fun recentLive(): List<Media> = cachedList("recent_live")
     fun addRecentLive(m: Media) {
-        val l = recentLive()
+        val l = recentLive().toMutableList()
         l.removeAll { it.key == m.key }
         l.add(0, m)
         saveList("recent_live", l.take(20))
     }
 
-    fun clearHistory() = p.edit().putString("continue", "[]").putString("recent_live", "[]").apply()
+    fun clearHistory() {
+        val e = p.edit().putString("continue", "[]").putString("recent_live", "[]")
+        p.all.keys.forEach { k ->
+            if (k.startsWith("pos_") || k.startsWith("dur_") || k.startsWith("seen_")) e.remove(k)
+        }
+        e.apply()
+        synchronized(cacheLock) {
+            listCache.remove("continue")
+            listCache.remove("recent_live")
+        }
+    }
 
     fun logout() {
         val keep = lang
-        p.edit().clear().apply()
-        lang = keep
+        p.edit().clear().putInt("defaultsv", DEFAULTS_VERSION).putString("lang", keep).apply()
+        synchronized(cacheLock) { listCache.clear() }
+    }
+
+    companion object {
+        private val cacheLock = Any()
+        private val listCache = HashMap<String, List<Media>>()
     }
 }

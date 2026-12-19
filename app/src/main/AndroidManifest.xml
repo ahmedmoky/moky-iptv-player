@@ -39,6 +39,7 @@
         </activity>
 
         <activity android:name=".LoginActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".ServersActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
         <activity android:name=".DetailsActivity" android:exported="false" />
         <activity
             android:name=".PlayerActivity"

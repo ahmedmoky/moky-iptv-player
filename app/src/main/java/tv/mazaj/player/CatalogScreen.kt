@@ -40,7 +40,10 @@ import androidx.compose.ui.unit.sp
 import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.util.Calendar
 
 const val CAT_ALL = "__all"
@@ -168,6 +171,34 @@ fun CatalogScreen(act: Activity, prefs: Prefs, kind: Kind) {
         Repo.sorted(l, sort)
     }
 
+    // Preload visible and upcoming posters ahead of scrolling (TMDB lookups + image decoding in parallel).
+    LaunchedEffect(grid.firstVisibleItemIndex, shown) {
+        if (shown.isEmpty()) return@LaunchedEffect
+        val start = grid.firstVisibleItemIndex.coerceIn(0, shown.size - 1)
+        val end = (start + 24).coerceAtMost(shown.size)
+        val batch = shown.subList(start, end)
+        preloadPosters(act, batch)
+        if (Tmdb.enabled) {
+            coroutineScope {
+                batch.forEach { m ->
+                    if (Tmdb.knownPoster(m) == null) {
+                        launch(Dispatchers.IO) {
+                            Tmdb.poster(m)?.let { url ->
+                                coil.Coil.imageLoader(act).enqueue(
+                                    coil.request.ImageRequest.Builder(act)
+                                        .data(url)
+                                        .size(240, 360)
+                                        .precision(coil.size.Precision.INEXACT)
+                                        .build(),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Row(Modifier.fillMaxSize()) {
         // Categories
         Column(Modifier.width(300.dp).fillMaxHeight().background(C.panel)) {
@@ -180,7 +211,7 @@ fun CatalogScreen(act: Activity, prefs: Prefs, kind: Kind) {
                 items(categories, key = { it.id }) { c ->
                     CategoryItem(
                         c, selected == c.id,
-                        if (c.id == CAT_ALL) Modifier.focusRequester(first) else Modifier,
+                        if (c.id == startCat) Modifier.focusRequester(first) else Modifier,
                         onFocus = { pending = c.id },
                     ) { pending = c.id; selected = c.id }
                 }
@@ -234,6 +265,7 @@ fun CatalogScreen(act: Activity, prefs: Prefs, kind: Kind) {
                             m, progress = prefs.progress(m),
                             onLongClick = {
                                 val on = prefs.toggleFav(m)
+                                historyTick++
                                 toast(act, if (on) tr("أُضيف لقائمتي", "Added to My List") else tr("أُزيل من قائمتي", "Removed from My List"))
                             },
                         ) { Nav.open(act, m) }

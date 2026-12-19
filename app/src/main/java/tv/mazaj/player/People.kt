@@ -29,7 +29,13 @@ object People {
     private const val AGENT = "MokyIPTVPlayer/2.4 (Android TV IPTV player)"
     private val cache = ConcurrentHashMap<String, Person>()
     private val facts = ConcurrentHashMap<String, Facts>()
-    private val http = OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
+    private val http = Http.client.newBuilder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
+    private val validQid = Regex("Q\\d+")
+
+    fun clear() {
+        cache.clear()
+        facts.clear()
+    }
     private val film = Regex(
         "actor|actress|singer|comedian|director|filmmaker|screenwriter|presenter|model|rapper|musician|" +
             "ممثل|ممثلة|مغني|مغنية|مخرج|مخرجة|فنان|فنانة|مطرب|مطربة|كوميدي|مذيع|مذيعة|كاتب سيناريو",
@@ -104,10 +110,13 @@ object People {
     suspend fun facts(qid: String): Facts = withContext(Dispatchers.IO) {
         facts[qid]?.let { return@withContext it }
         if (qid.startsWith("tmdb:")) {
-            val f = Tmdb.facts(qid.removePrefix("tmdb:").toInt()) ?: Facts("", null, "", "", emptyList())
+            val tid = qid.removePrefix("tmdb:").toIntOrNull()
+            val f = tid?.let { Tmdb.facts(it) } ?: Facts("", null, "", "", emptyList())
+            if (facts.size > 200) facts.clear()
             facts[qid] = f
             return@withContext f
         }
+        if (!validQid.matches(qid)) return@withContext Facts("", null, "", "", emptyList())
         val langs = if (Lang.ar) "ar,en" else "en,ar"
         val info = runCatching {
             sparql(
@@ -124,12 +133,10 @@ object People {
 
         val born = info?.v("b").orEmpty().take(10)
         val died = info?.v("d").orEmpty().take(10)
-        val by = born.take(4).toIntOrNull()
-        val end = died.take(4).toIntOrNull() ?: Calendar.getInstance().get(Calendar.YEAR)
-        val age = by?.let { end - it }
+        val age = Tmdb.computeAge(born, died)
 
-        // Titles in the subscription, keyed for a loose match (أ/ا, ة/ه, case).
-        val library = (Repo.items(Kind.MOVIE) + Repo.items(Kind.SERIES)).map { searchKey(it.name) to it }
+        // Reuse Tmdb's cached normalized library instead of rebuilding 30k+ pairs on every lookup.
+        val library = Tmdb.library()
         val works = rows.mapNotNull { r ->
             val t = r.v("wLabel")
             if (t.isBlank() || t.matches(Regex("Q\\d+"))) return@mapNotNull null
@@ -139,6 +146,7 @@ object People {
         }.sortedByDescending { if (it.here != null) 1 else 0 }
 
         val f = Facts(born, age, died, info?.v("placeLabel").orEmpty().takeUnless { it.matches(Regex("Q\\d+")) }.orEmpty(), works)
+        if (facts.size > 200) facts.clear()
         facts[qid] = f
         f
     }

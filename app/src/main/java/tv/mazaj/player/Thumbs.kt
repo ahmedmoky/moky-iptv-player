@@ -2,33 +2,36 @@ package tv.mazaj.player
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.media.MediaMetadataRetriever
-import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * Real thumbnails for episodes whose server gives them all the same picture: one frame from
- * about a fifth into the episode, made once (one at a time) and kept on disk.
- */
 /** The subscription usually allows one stream at a time: previews and thumbnails take turns. */
 object Conn {
     val lock = Mutex()
 }
 
+/**
+ * Real thumbnails for episodes whose server gives them all the same picture: one frame from
+ * about a third into the episode, saved atomically and capped on disk.
+ */
 object Thumbs {
-    private val failed = HashSet<String>()
+    private const val MAX_BYTES = 150L * 1024 * 1024
+    private val cleaned = AtomicBoolean(false)
+    private val safeName = Regex("[^A-Za-z0-9_-]")
 
-    // "thumbs2": frames from a third of the way in. The old folder held frames from the opening titles (alike for every
-    // episode) and is removed once.
-    @Volatile private var cleaned = false
-    private fun file(ctx: Context, m: Media): File {
-        if (!cleaned) { cleaned = true; runCatching { File(ctx.cacheDir, "thumbs").deleteRecursively() } }
-        return File(ctx.cacheDir, "thumbs2/${m.id}.jpg")
+    private fun dir(ctx: Context): File {
+        if (cleaned.compareAndSet(false, true)) {
+            val old = File(ctx.cacheDir, "thumbs")
+            if (old.exists()) Thread { runCatching { old.deleteRecursively() } }.apply { isDaemon = true; start() }
+        }
+        return File(ctx.cacheDir, "thumbs2")
     }
+
+    private fun file(ctx: Context, m: Media): File =
+        File(dir(ctx), "${safeName.replace(m.id, "_")}.jpg")
 
     fun cached(ctx: Context, m: Media): String? = file(ctx, m).takeIf { it.length() > 0 }?.let { "file://${it.path}" }
 
@@ -37,43 +40,22 @@ object Thumbs {
         runCatching {
             val f = file(ctx, m)
             f.parentFile?.mkdirs()
-            f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 82, it) }
+            val tmp = File(f.path + ".part")
+            tmp.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 82, it) }
+            if (!tmp.renameTo(f)) { f.delete(); if (!tmp.renameTo(f)) tmp.delete() }
+            trim(f.parentFile)
             "file://${f.path}"
         }.getOrNull()
     }
 
-    suspend fun make(ctx: Context, m: Media, url: String): String? {
-        cached(ctx, m)?.let { return it }
-        if (m.key in failed) return null
-        return run {
-            cached(ctx, m) ?: withContext(Dispatchers.IO) {
-                val r = MediaMetadataRetriever()
-                try {
-                    r.setDataSource(url, mapOf("User-Agent" to UA))
-                    // The server streams the file from the start, so an early frame is far quicker than one
-                    // minutes in: ~50 s (past most intros), or a tenth of a short video.
-                    val t0 = System.currentTimeMillis()
-                    val durMs = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                    val atUs = if (durMs in 1..500_000) durMs * 100 else 50_000_000L
-                    val bmp: Bitmap? = if (Build.VERSION.SDK_INT >= 27) {
-                        r.getScaledFrameAtTime(atUs, MediaMetadataRetriever.OPTION_PREVIOUS_SYNC, 480, 270)
-                    } else {
-                        r.getFrameAtTime(atUs, MediaMetadataRetriever.OPTION_PREVIOUS_SYNC)
-                    }
-                    android.util.Log.i("Moky", "thumb in ${System.currentTimeMillis() - t0} ms")
-                    if (bmp == null) { failed += m.key; return@withContext null }
-                    val f = file(ctx, m)
-                    f.parentFile?.mkdirs()
-                    f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 82, it) }
-                    "file://${f.path}"
-                } catch (e: Exception) {
-                    failed += m.key
-                    android.util.Log.w("Moky", "thumb failed: ${e.javaClass.simpleName}")
-                    null
-                } finally {
-                    runCatching { r.release() }
-                }
-            }
+    private fun trim(d: File?) {
+        val files = d?.listFiles { f -> f.isFile && f.name.endsWith(".jpg") } ?: return
+        var total = files.sumOf { it.length() }
+        if (total <= MAX_BYTES) return
+        files.sortedBy { it.lastModified() }.forEach { f ->
+            if (total <= MAX_BYTES * 3 / 4) return
+            total -= f.length()
+            f.delete()
         }
     }
 }

@@ -55,8 +55,12 @@ import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
 import androidx.tv.material3.darkColorScheme
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.size.Precision
+import kotlinx.coroutines.delay
 import org.json.JSONObject
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 object C {
     val bg = Color(0xFF0B0B0F)
@@ -108,6 +112,16 @@ open class BaseActivity : ComponentActivity() {
 }
 
 object Nav {
+    private val allowedKeys = ConcurrentHashMap.newKeySet<String>()
+
+    fun markAllowed(key: String) {
+        if (allowedKeys.size > 500) allowedKeys.clear()
+        allowedKeys.add(key)
+    }
+
+    fun isAllowed(key: String): Boolean = key in allowedKeys
+    fun clearAllowed() { allowedKeys.clear() }
+
     fun open(a: Activity, m: Media, queue: List<Media> = emptyList()) {
         when (m.kind) {
             Kind.MOVIE, Kind.SERIES -> a.startActivity(withMedia(Intent(a, DetailsActivity::class.java), m))
@@ -130,7 +144,25 @@ object Nav {
     }
 
     fun withMedia(i: Intent, m: Media): Intent = i.putExtra("media", m.toJson().toString())
-    fun media(i: Intent) = Media.fromJson(JSONObject(i.getStringExtra("media")!!))
+    fun mediaOrNull(i: Intent): Media? = runCatching {
+        i.getStringExtra("media")?.let { Media.fromJson(JSONObject(it)) }
+    }.getOrNull()
+    fun media(i: Intent) = mediaOrNull(i) ?: throw IllegalArgumentException("Missing media extra")
+}
+
+/** Preloads poster images at card resolution into Coil's cache ahead of scrolling. */
+fun preloadPosters(ctx: Context, items: List<Media>) {
+    val loader = coil.Coil.imageLoader(ctx)
+    items.forEach { m ->
+        val url = Tmdb.shownPoster(m) ?: return@forEach
+        loader.enqueue(
+            ImageRequest.Builder(ctx)
+                .data(url)
+                .size(240, 360)
+                .precision(Precision.INEXACT)
+                .build(),
+        )
+    }
 }
 
 fun toast(c: Context?, text: String) {
@@ -236,16 +268,32 @@ fun PosterCard(
                     m.name, color = C.muted, fontSize = 13.sp, maxLines = 4,
                     modifier = Modifier.align(Alignment.Center).padding(8.dp),
                 )
-                // TMDB's poster when it has one; the provider's while TMDB is still being asked and when it has none
-                // (empty text = no match, null = still asking). A poster TMDB answered before is known at once.
-                val tmdbPoster by produceState(Tmdb.knownPoster(m), m.key) { value = Tmdb.poster(m).orEmpty() }
+                // TMDB's poster when it has one; skip coroutine work completely if TMDB is off or already cached.
+                val cachedPoster = if (Tmdb.enabled) Tmdb.knownPoster(m) else ""
+                val tmdbPoster by if (Tmdb.enabled && cachedPoster == null) {
+                    produceState<String?>(null, m.key) {
+                        delay(50) // debounce fast remote scrolling before hitting TMDB
+                        value = Tmdb.poster(m).orEmpty()
+                    }
+                } else {
+                    androidx.compose.runtime.remember(m.key, cachedPoster) { androidx.compose.runtime.mutableStateOf(cachedPoster) }
+                }
                 val pic = when {
                     !Tmdb.enabled -> m.image
-                    tmdbPoster == null -> m.image
-                    tmdbPoster!!.isEmpty() -> m.image
+                    tmdbPoster.isNullOrEmpty() -> m.image
                     else -> tmdbPoster
                 }
-                AsyncImage(pic, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                val ctx = androidx.compose.ui.platform.LocalContext.current
+                val req = androidx.compose.runtime.remember(pic) {
+                    pic?.let {
+                        ImageRequest.Builder(ctx)
+                            .data(it)
+                            .size(240, 360)
+                            .precision(Precision.INEXACT)
+                            .build()
+                    }
+                }
+                if (req != null) AsyncImage(req, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
                 Box(
                     Modifier.fillMaxWidth().fillMaxHeight(0.45f).align(Alignment.BottomCenter)
                         .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xE6000000)))),
@@ -300,8 +348,18 @@ fun WideCard(
         scale = ClickableSurfaceDefaults.scale(focusedScale = 1.07f),
     ) {
         Box(Modifier.fillMaxSize()) {
-            AsyncImage(
-                image, null, contentScale = if (fit) ContentScale.Fit else ContentScale.Crop,
+            val ctx = androidx.compose.ui.platform.LocalContext.current
+            val req = androidx.compose.runtime.remember(image, fit) {
+                image?.let {
+                    ImageRequest.Builder(ctx)
+                        .data(it)
+                        .size(if (fit) 220 else 420, if (fit) 124 else 236)
+                        .precision(Precision.INEXACT)
+                        .build()
+                }
+            }
+            if (req != null) AsyncImage(
+                req, null, contentScale = if (fit) ContentScale.Fit else ContentScale.Crop,
                 modifier = Modifier.fillMaxSize().padding(if (fit) 18.dp else 0.dp),
             )
             Box(
@@ -354,9 +412,13 @@ fun BackdropImage(url: String?, modifier: Modifier = Modifier, strength: Float =
     // while the rows above scroll (three full-screen blends per frame were too much for a weak GPU).
     // Never with a video on top (the trailer's WebView): an offscreen layer around it makes every video frame re-render the whole stack.
     Box(modifier.fillMaxSize().then(if (cache) Modifier.graphicsLayer(compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen) else Modifier)) {
-        AsyncImage(url, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+        val ctx = androidx.compose.ui.platform.LocalContext.current
+        val req = androidx.compose.runtime.remember(url) {
+            url?.let { ImageRequest.Builder(ctx).data(it).size(1280, 720).precision(Precision.INEXACT).build() }
+        }
+        if (req != null) AsyncImage(req, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
         video()
-        val side = listOf(C.bg.copy(alpha = 0.98f * strength), C.bg.copy(alpha = 0.75f * strength), Color.Transparent)
+        val side = listOf(C.bg.copy(alpha = (0.98f * strength).coerceIn(0f, 1f)), C.bg.copy(alpha = (0.75f * strength).coerceIn(0f, 1f)), Color.Transparent)
         Box(
             Modifier.fillMaxSize().background(
                 Brush.horizontalGradient(if (rtl) side.reversed() else side),
@@ -385,9 +447,16 @@ private fun LightBackdrop(url: String?, under: String?, modifier: Modifier) {
         0f to C.bg.copy(alpha = 0.55f), 0.16f to Color.Transparent, 0.58f to Color.Transparent, 0.8f to C.bg.copy(alpha = 0.85f), 1f to C.bg,
     )
     Box(modifier.fillMaxSize().graphicsLayer(compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen)) {
+        val ctx = androidx.compose.ui.platform.LocalContext.current
+        val underReq = androidx.compose.runtime.remember(under) {
+            under?.let { ImageRequest.Builder(ctx).data(it).size(1280, 720).precision(Precision.INEXACT).build() }
+        }
+        val urlReq = androidx.compose.runtime.remember(url) {
+            url?.let { ImageRequest.Builder(ctx).data(it).size(1280, 720).precision(Precision.INEXACT).build() }
+        }
         // The provider's picture underneath, so the hero is never black while the sharp one decodes.
-        if (under != null && under != url) AsyncImage(under, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-        AsyncImage(url, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+        if (underReq != null && under != url) AsyncImage(underReq, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+        if (urlReq != null) AsyncImage(urlReq, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
         Box(Modifier.fillMaxSize().background(Brush.horizontalGradient(*sideStops)))
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(*vertStops)))
     }

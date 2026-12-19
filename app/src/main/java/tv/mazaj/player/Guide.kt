@@ -33,6 +33,7 @@ object Xmltv {
             val t0 = System.currentTimeMillis()
             runCatching { parse(f) }.onSuccess {
                 data = it
+                nameMap = null
                 loadedAt = now
                 android.util.Log.i("Moky", "xmltv ${it.size} channels in ${System.currentTimeMillis() - t0} ms")
             }.onFailure { android.util.Log.w("Moky", "xmltv parse: $it") }
@@ -41,9 +42,15 @@ object Xmltv {
     }
     }
 
+    fun clear() {
+        data = emptyMap()
+        nameMap = null
+        loadedAt = 0L
+    }
+
     private val quality = Regex("\\b(4K|UHD|FHD|HD|SD|HEVC|\\d{3,4}P)\\b")
     private fun norm(s: String) = s.uppercase().replace(quality, " ").replace(Regex("[^A-Z0-9\\u0600-\\u06FF]"), "")
-    private var nameMap: Map<String, String>? = null
+    @Volatile private var nameMap: Map<String, String>? = null
 
     /**
      * The guide for one channel: by its own epg id, or else by the same channel name without the quality tag
@@ -62,7 +69,15 @@ object Xmltv {
     }
 
     private fun parse(f: File): Map<String, List<Epg>> {
-        val fmt = SimpleDateFormat("yyyyMMddHHmmss Z", Locale.US)
+        val fmtTz = SimpleDateFormat("yyyyMMddHHmmss Z", Locale.US)
+        val fmtNoTz = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }
+        fun parseTime(raw: String?): Long {
+            val s = raw?.trim().orEmpty()
+            if (s.isEmpty()) return 0L
+            return runCatching { fmtTz.parse(s)?.time }.getOrNull()
+                ?: runCatching { fmtNoTz.parse(s.take(14))?.time }.getOrNull()
+                ?: 0L
+        }
         val out = HashMap<String, MutableList<Epg>>()
         val p = Xml.newPullParser()
         f.inputStream().buffered().use { s ->
@@ -71,8 +86,8 @@ object Xmltv {
             while (ev != XmlPullParser.END_DOCUMENT) {
                 if (ev == XmlPullParser.START_TAG && p.name == "programme") {
                     val ch = p.getAttributeValue(null, "channel").orEmpty()
-                    val start = runCatching { fmt.parse(p.getAttributeValue(null, "start"))!!.time }.getOrDefault(0L)
-                    val stop = runCatching { fmt.parse(p.getAttributeValue(null, "stop"))!!.time }.getOrDefault(0L)
+                    val start = parseTime(p.getAttributeValue(null, "start"))
+                    val stop = parseTime(p.getAttributeValue(null, "stop"))
                     var title = ""
                     var desc = ""
                     while (true) {

@@ -90,6 +90,7 @@ Built from scratch in Kotlin with Compose for TV and Media3 ExoPlayer. Arabic an
 - Built for TVs with about 2 GB of RAM and a weak GPU: no heavy animations, small memory use
 - Lists refresh in the background every few hours without slowing start-up
 - Built-in internet speed test against your own server
+- **Several server addresses** for one subscription (Settings > Servers): each is tested, and if the one in use fails, the app switches to the next that works by itself, even in the middle of a film
 
 ## How disk playback works
 

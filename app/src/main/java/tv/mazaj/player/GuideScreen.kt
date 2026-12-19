@@ -33,6 +33,11 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -72,6 +77,8 @@ fun GuideScreen(act: Activity, prefs: Prefs) {
             .sortedBy { it.num.takeIf { n -> n > 0 } ?: Int.MAX_VALUE }
     }
     var windowStart by remember { mutableLongStateOf(floorHalfHour(System.currentTimeMillis())) }
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) { while (true) { delay(60_000); now = System.currentTimeMillis() } }
     var selected by remember { mutableStateOf<Pair<Media, Epg>?>(null) }
     val first = remember { FocusRequester() }
     LaunchedEffect(channels.isNotEmpty()) {
@@ -121,22 +128,28 @@ fun GuideScreen(act: Activity, prefs: Prefs) {
                             }
                             Box(Modifier.width(tlW).fillMaxSize().clip(RoundedCornerShape(6.dp)).background(C.panel)) {
                                 val end = windowStart + WINDOW
-                                val now = System.currentTimeMillis()
                                 var attached = false
-                                for (e in list) {
-                                    if (e.end <= windowStart || e.start >= end) continue
+                                val visible = list.filter { it.end > windowStart && it.start < end }
+                                visible.forEachIndexed { idx, e ->
                                     val s = maxOf(e.start, windowStart)
                                     val w = perMs * (minOf(e.end, end) - s).toFloat()
                                     val current = now in e.start until e.end
-                                    val mod = if (firstRow && current && !attached) { attached = true; Modifier.focusRequester(first) } else Modifier
+                                    val mod = if (firstRow && (current || idx == 0) && !attached) { attached = true; Modifier.focusRequester(first) } else Modifier
+                                    val prev = if (idx == 0) list.lastOrNull { it.end <= windowStart } else null
                                     key(e.start) {
                                         Cell(
                                             e, current, w - 3.dp,
-                                            mod.offset(x = perMs * (s - windowStart).toFloat()),
+                                            mod.offset(x = perMs * (s - windowStart).toFloat())
+                                                .onPreviewKeyEvent { ev ->
+                                                    if (ev.type == KeyEventType.KeyDown && ev.key == Key.DirectionLeft && prev != null) {
+                                                        windowStart = floorHalfHour(prev.start)
+                                                        true
+                                                    } else false
+                                                },
                                             onFocus = {
                                                 selected = ch to e
                                                 // Keep the focused programme inside the 3-hour window.
-                                                if (e.end > end) windowStart = floorHalfHour(e.start)
+                                                if (e.end > end && e.start > windowStart) windowStart = floorHalfHour(e.start)
                                                 else if (e.start < windowStart) windowStart = floorHalfHour(e.start)
                                             },
                                         ) {

@@ -46,6 +46,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -92,7 +93,9 @@ import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
 import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -137,7 +140,7 @@ object PlayerFactory {
             .setLoadControl(load)
             .setMediaSourceFactory(
                 DefaultMediaSourceFactory(
-                    if (disk != null) androidx.media3.datasource.DataSource.Factory { DiskReadSource(disk) } else http, extractors,
+                    if (disk != null) androidx.media3.datasource.DataSource.Factory { RoutingDataSource(DiskReadSource(disk), http.createDataSource()) } else http, extractors,
                 ),
             )
             .apply { if (meter != null) setBandwidthMeter(meter) }
@@ -152,12 +155,14 @@ object PlayerFactory {
     }
 
     val client: okhttp3.OkHttpClient by lazy {
-        okhttp3.OkHttpClient.Builder()
-            .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS).readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
-            .followRedirects(true).followSslRedirects(true).build()
+        Http.client.newBuilder()
+            .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
     }
 
     private val warmed = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    fun clearWarmed() { warmed.clear() }
 
     /**
      * The server takes ~15 s to answer the FIRST request for a film (it fetches the file); after that every request is
@@ -166,6 +171,7 @@ object PlayerFactory {
      */
     fun warm(url: String) {
         if (url.isBlank() || !warmed.add(url)) return
+        if (warmed.size > 200) warmed.clear()
         Thread {
             val t = System.currentTimeMillis()
             runCatching {
@@ -174,21 +180,54 @@ object PlayerFactory {
                 ).execute().close()
                 android.util.Log.i("Moky", "warm-up done in ${System.currentTimeMillis() - t}ms")
             }.onFailure { warmed.remove(url); android.util.Log.w("Moky", "warm-up failed: ${it.javaClass.simpleName}") }
-        }.start()
+        }.apply { isDaemon = true; start() }
     }
 
     fun item(url: String): MediaItem = MediaItem.Builder().setUri(url)
-        .apply { if (url.endsWith(".m3u8")) setMimeType(MimeTypes.APPLICATION_M3U8) }
+        .apply { if (url.endsWith(".m3u8", ignoreCase = true)) setMimeType(MimeTypes.APPLICATION_M3U8) }
         .build()
+}
+
+/** Routes HLS playlists/segments to HTTP and progressive films/episodes to [DiskReadSource]. */
+@OptIn(UnstableApi::class)
+private class RoutingDataSource(
+    private val disk: DiskReadSource,
+    private val http: androidx.media3.datasource.DataSource,
+) : androidx.media3.datasource.DataSource {
+    private var active: androidx.media3.datasource.DataSource? = null
+
+    override fun addTransferListener(transferListener: androidx.media3.datasource.TransferListener) {
+        disk.addTransferListener(transferListener)
+        http.addTransferListener(transferListener)
+    }
+
+    override fun open(dataSpec: androidx.media3.datasource.DataSpec): Long {
+        val u = dataSpec.uri.toString().lowercase()
+        val useHttp = u.contains(".m3u8") || u.endsWith(".ts")
+        val src = if (useHttp) http else disk
+        active = src
+        return src.open(dataSpec)
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+        active?.read(buffer, offset, length) ?: MC.RESULT_END_OF_INPUT
+
+    override fun getUri(): android.net.Uri? = active?.uri
+
+    override fun close() {
+        active?.close()
+        active = null
+    }
 }
 
 class PlayerActivity : BaseActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (!requireAccount()) return
+        val m = Nav.mediaOrNull(intent)
+        if (m == null) { finish(); return }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (android.os.Build.VERSION.SDK_INT >= 26) window.colorMode = android.content.pm.ActivityInfo.COLOR_MODE_HDR
-        val m = Nav.media(intent)
         val resume = intent.getBooleanExtra("resume", false)
         android.util.Log.i("Moky", "play ${m.kind} ${m.id} ${m.ext} '${m.name}'")
         setContent { MokyTheme { PlayerScreen(this, m, resume) } }
@@ -203,12 +242,28 @@ private data class Opt(val label: String, val selected: Boolean, val apply: () -
 @Composable
 fun PlayerScreen(act: Activity, start: Media, resumeFirst: Boolean) {
     val prefs = remember { Prefs(act) }
+    val scope = rememberCoroutineScope()
+    var unlocked by remember { mutableStateOf(!prefs.locked || start.kind == Kind.LIVE || Nav.isAllowed(start.key)) }
+    if (!unlocked) {
+        Box(Modifier.fillMaxSize().background(Color.Black)) {
+            PinDialog(
+                tr("المحتوى محمي برمز PIN", "Protected by parental PIN"),
+                prefs.pin,
+                onDismiss = { act.finish() },
+            ) {
+                Nav.markAllowed(start.key)
+                unlocked = true
+            }
+        }
+        return
+    }
     val meter = remember { DefaultBandwidthMeter.Builder(act).build() }
     val vod = start.kind == Kind.MOVIE || start.kind == Kind.EPISODE
     // A film or episode is downloaded onto the disk over one connection and played from there (not for HLS).
-    val prefetch = remember { if (vod && !start.ext.equals("m3u8", true)) DiskPrefetch(act, meter) else null }
+    val prefetch = remember { if (vod) DiskPrefetch(act, meter) else null }
     val player = remember { PlayerFactory.create(act, prefs, meter, vod = vod, feed = prefetch) }
-    DisposableEffect(Unit) { onDispose { prefetch?.stop() } }
+    var retryJob by remember { mutableStateOf<Job?>(null) }
+    DisposableEffect(Unit) { onDispose { retryJob?.cancel(); prefetch?.release() } }
     var media by remember { mutableStateOf(start) }
     val live = media.kind == Kind.LIVE
     var queue by remember { mutableStateOf(Repo.playQueue.takeIf { q -> q.any { it.key == start.key } } ?: listOf(start)) }
@@ -223,27 +278,37 @@ fun PlayerScreen(act: Activity, start: Media, resumeFirst: Boolean) {
     var diskAheadMs by remember { mutableLongStateOf(0L) }
     var playing by remember { mutableStateOf(true) }
     var status by remember { mutableStateOf<String?>(null) }
+    var statusTransient by remember { mutableStateOf(false) }
     var loadingNote by remember { mutableStateOf<String?>(null) }
     var retries by remember { mutableIntStateOf(0) }
     var aspect by remember { mutableIntStateOf(prefs.aspect) }
-    var videoAr by remember { mutableStateOf(0f) }
     var speed by remember { mutableStateOf(1f) }
     var epg by remember { mutableStateOf<List<Epg>>(emptyList()) }
     var techSegs by remember { mutableStateOf(emptyList<Pair<String, Color>>()) }
     var resTag by remember { mutableStateOf("") }
     var badges by remember { mutableStateOf(emptyList<String>()) }
-    var view by remember { mutableStateOf<PlayerView?>(null) }
     var pausedInBackground by remember { mutableStateOf(false) }
     val root = remember { FocusRequester() }
     val playBtn = remember { FocusRequester() }
     val seekFocus = remember { FocusRequester() }
     var hint by remember { mutableStateOf("") }
 
+    LaunchedEffect(status, statusTransient) {
+        if (status != null && statusTransient) {
+            delay(2_500)
+            status = null
+            statusTransient = false
+        }
+    }
+
     fun startMedia(m: Media, resume: Boolean) {
+        retryJob?.cancel()
+        retryJob = null
         fromStart = !(resume && prefs.position(m) > 0)
         media = m
         retries = 0
         status = null
+        statusTransient = false
         epg = emptyList()
         player.setMediaItem(PlayerFactory.item(Repo.url(m, prefs)))
         if (resume) prefs.position(m).takeIf { it > 0 }?.let { player.seekTo(it) }
@@ -257,7 +322,7 @@ fun PlayerScreen(act: Activity, start: Media, resumeFirst: Boolean) {
         val d = player.duration
         if (d > 0) {
             prefs.savePosition(media, player.currentPosition, d)
-            WatchNext.update(act, media, player.currentPosition, d)
+            WatchNext.update(act, media, player.currentPosition, d, prefs.locked)
         }
     }
 
@@ -273,7 +338,9 @@ fun PlayerScreen(act: Activity, start: Media, resumeFirst: Boolean) {
     }
 
     fun seek(by: Long) {
-        player.seekTo((player.currentPosition + by).coerceIn(0, max(0, player.duration)))
+        val d = player.duration
+        val target = if (d > 0) (player.currentPosition + by).coerceIn(0, d) else (player.currentPosition + by).coerceAtLeast(0)
+        player.seekTo(target)
         overlay = true
         lastKey = System.currentTimeMillis()
     }
@@ -310,15 +377,14 @@ fun PlayerScreen(act: Activity, start: Media, resumeFirst: Boolean) {
                 if (state == Player.STATE_ENDED && media.kind != Kind.LIVE && player.mediaItemCount > 0 && player.duration > 0) {
                     prefetch?.drop()
                     prefs.savePosition(media, player.duration, player.duration)
-                    WatchNext.update(act, media, player.duration, player.duration)
+                    WatchNext.update(act, media, player.duration, player.duration, prefs.locked)
                     val i = queue.indexOfFirst { it.key == media.key }
                     val n = queue.getOrNull(i + 1)
-                    if (n != null && prefs.autoNext && media.kind == Kind.EPISODE) startMedia(n, true) else act.finish()
+                    if (n != null && prefs.autoNext && media.kind == Kind.EPISODE) {
+                        Nav.markAllowed(n.key)
+                        startMedia(n, true)
+                    } else act.finish()
                 }
-            }
-
-            override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
-                if (videoSize.height > 0) videoAr = videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -327,7 +393,10 @@ fun PlayerScreen(act: Activity, start: Media, resumeFirst: Boolean) {
 
             override fun onPlayerError(error: PlaybackException) {
                 android.util.Log.w("Moky", "error ${error.errorCodeName}", error)
-                if (retries >= 6) {
+                val manyHosts = runCatching { Repo.api.hosts.size > 1 }.getOrDefault(false)
+                val maxRetries = if (prefetch?.failed == true && !manyHosts) 2 else 6
+                if (retries >= maxRetries) {
+                    statusTransient = false
                     status = tr(
                         "تعذر التشغيل (${error.errorCodeName}). جرّب قناة ثانية أو غيّر صيغة البث من الإعدادات.",
                         "Playback failed (${error.errorCodeName}). Try another channel or switch the stream format in Settings.",
@@ -335,32 +404,56 @@ fun PlayerScreen(act: Activity, start: Media, resumeFirst: Boolean) {
                     return
                 }
                 retries++
+                statusTransient = false
                 status = tr("جاري إعادة الاتصال… ($retries)", "Reconnecting… ($retries)")
                 val at = player.currentPosition
-                view?.postDelayed({
-                    if (act.isFinishing) return@postDelayed
+                val failedKey = media.key
+                val delayMs = 1_500L * retries
+                retryJob?.cancel()
+                val downloadFailed = prefetch?.failed == true
+                retryJob = scope.launch {
+                    delay(delayMs)
+                    if (act.isFinishing || media.key != failedKey) return@launch
+                    // From the second failure (or when the film download gave up), check the host and move to another that works.
+                    if (manyHosts && (retries >= 2 || downloadFailed)) {
+                        val before = Repo.api.base
+                        val now = withContext(Dispatchers.IO) { Repo.api.pickWorking() }
+                        if (act.isFinishing || media.key != failedKey) return@launch
+                        if (now != null && now != before) {
+                            val n = Repo.api.hosts.indexOf(now) + 1
+                            statusTransient = true
+                            status = tr("تم التحويل للسيرفر رقم $n", "Switched to server $n")
+                            player.setMediaItem(PlayerFactory.item(Repo.url(media, prefs)))
+                            if (media.kind != Kind.LIVE) player.seekTo(at)
+                            player.prepare()
+                            player.play()
+                            return@launch
+                        }
+                    }
                     if (media.kind == Kind.LIVE || error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) player.seekToDefaultPosition()
                     else player.seekTo(at)
                     player.prepare()
                     player.play()
-                }, 1_500L * retries)
+                }
             }
         }
         player.addListener(l)
         onDispose {
+            retryJob?.cancel()
             player.removeListener(l)
         }
     }
 
-    // Pause in the background, save the position, release on exit.
+    // Pause in the background, stop disk download, save the position, release on exit.
     val owner = LocalLifecycleOwner.current
     DisposableEffect(owner) {
         val obs = LifecycleEventObserver { _, e ->
             when (e) {
-                Lifecycle.Event.ON_STOP -> { save(); player.playWhenReady = false; pausedInBackground = true }
+                Lifecycle.Event.ON_STOP -> { save(); retryJob?.cancel(); player.playWhenReady = false; prefetch?.hold(); pausedInBackground = true }
                 Lifecycle.Event.ON_START -> if (pausedInBackground && player.mediaItemCount > 0) {
                     pausedInBackground = false
                     if (media.kind == Kind.LIVE) player.seekToDefaultPosition()
+                    prefetch?.resume()
                     player.prepare()
                     player.playWhenReady = true
                 }
@@ -370,6 +463,7 @@ fun PlayerScreen(act: Activity, start: Media, resumeFirst: Boolean) {
         owner.lifecycle.addObserver(obs)
         onDispose {
             owner.lifecycle.removeObserver(obs)
+            retryJob?.cancel()
             save()
             player.release()
         }
@@ -506,6 +600,7 @@ fun PlayerScreen(act: Activity, start: Media, resumeFirst: Boolean) {
     fun skipIntro() {
         val to = minOf(pos + prefs.introSec * 1000L, dur - 5_000L)
         player.seekTo(to)
+        statusTransient = true
         status = tr("تم تخطي المقدمة", "Intro skipped")
     }
 
@@ -571,7 +666,6 @@ fun PlayerScreen(act: Activity, start: Media, resumeFirst: Boolean) {
                         this.player = player
                         setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS)
                         subtitleView?.visibility = android.view.View.GONE
-                        view = this
                     }
                 },
                 update = {
@@ -679,10 +773,10 @@ fun PlayerScreen(act: Activity, start: Media, resumeFirst: Boolean) {
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         if (!live) {
-                            SeekBar(pos, dur, buffered + diskAheadMs, Modifier.focusRequester(seekFocus), onFocus = {}, onSeek = { seek(it) }) {
+                            SeekBar(pos, dur, buffered + diskAheadMs, Modifier.focusRequester(seekFocus), onFocus = { hint = "" }, onSeek = { seek(it) }) {
                                 if (player.isPlaying) player.pause() else player.play()
                             }
-                            Gap(h = 12.dp)
+                            Gap(h = 6.dp)
                         } else {
                             val now = System.currentTimeMillis()
                             val cur = epg.firstOrNull { now in it.start until it.end }
@@ -695,10 +789,12 @@ fun PlayerScreen(act: Activity, start: Media, resumeFirst: Boolean) {
                                 if (nxt != null) Text("${hm(nxt.start)} / ${hm(nxt.end)}  -  ${nxt.title}", color = Color(0xFFB0B0B8), fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 if (cur == null && nxt == null) Text(tr("لا يوجد دليل برامج", "No guide data"), color = Color(0xFFB0B0B8), fontSize = 15.sp)
                             }
-                            Gap(h = 10.dp)
+                            Gap(h = 6.dp)
                         }
+                        Text(hint.ifEmpty { " " }, color = Color(0xFFD0D0D8), fontSize = 14.sp, maxLines = 1)
+                        Gap(h = 4.dp)
                         val prev = if (!live && index > 0) queue.getOrNull(index - 1) else null
-                        val h: (String) -> Unit = {}
+                        val h: (String) -> Unit = { hint = it }
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                             if (!live) {
                                 if (media.kind == Kind.EPISODE && queue.size > 1) IconBtn(R.drawable.ic_series, tr("الحلقات", "Episodes"), h) { panel = Panel.EPISODES }
@@ -774,22 +870,6 @@ fun PlayerScreen(act: Activity, start: Media, resumeFirst: Boolean) {
 }
 
 private fun hm(ms: Long) = SimpleDateFormat("h:mm a", Locale(if (Lang.ar) "ar" else "en")).format(Date(ms))
-
-@Composable
-private fun CtrlButton(text: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    Surface(
-        onClick = onClick,
-        modifier = modifier,
-        shape = ClickableSurfaceDefaults.shape(RoundedCornerShape(50)),
-        colors = ClickableSurfaceDefaults.colors(
-            containerColor = Color(0x33FFFFFF), contentColor = Color.White,
-            focusedContainerColor = Color.White, focusedContentColor = Color.Black,
-        ),
-        scale = ClickableSurfaceDefaults.scale(focusedScale = 1.08f),
-    ) {
-        Text(text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp))
-    }
-}
 
 /** Round icon button; its name shows above the bar while it has focus. */
 @Composable
@@ -879,7 +959,11 @@ private fun SidePanel(title: String, opts: List<Opt>, logos: List<String?>?, clo
             Modifier.align(Alignment.CenterEnd).width(420.dp).fillMaxHeight().background(Color(0xF0101015)).padding(vertical = 30.dp),
         ) {
             Text(title, color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 28.dp, vertical = 10.dp))
-            if (opts.isEmpty()) Text(tr("لا توجد خيارات لهذا البث", "Nothing to choose for this stream"), color = C.muted, fontSize = 16.sp, modifier = Modifier.padding(28.dp))
+            if (opts.isEmpty()) Text(
+                tr("لا توجد خيارات لهذا البث", "Nothing to choose for this stream"),
+                color = C.muted, fontSize = 16.sp,
+                modifier = Modifier.padding(28.dp).focusRequester(focus).focusable(),
+            )
             LazyColumn(state = state, contentPadding = PaddingValues(horizontal = 16.dp)) {
                 itemsIndexed(opts) { i, o ->
                     Surface(

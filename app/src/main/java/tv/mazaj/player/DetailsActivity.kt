@@ -88,7 +88,8 @@ class DetailsActivity : BaseActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (!requireAccount()) return
-        val m = Nav.media(intent)
+        val m = Nav.mediaOrNull(intent)
+        if (m == null) { finish(); return }
         setContent { MokyTheme { DetailsScreen(this, m) } }
     }
 }
@@ -101,7 +102,7 @@ class DetailsActivity : BaseActivity() {
 object Prefetch {
     private const val TTL = 30 * 60_000L
     private val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
-    private var pending: kotlinx.coroutines.Job? = null
+    @Volatile private var pending: kotlinx.coroutines.Job? = null
     private val bases = object : android.util.LruCache<String, Pair<Long, kotlinx.coroutines.Deferred<Details>>>(40) {}
     private val full = object : android.util.LruCache<String, Pair<Long, Details>>(40) {}
 
@@ -109,16 +110,33 @@ object Prefetch {
     fun ready(m: Media): Details? = full.get(m.key)?.takeIf { System.currentTimeMillis() - it.first < TTL }?.second
 
     /** The provider's details: one shared request, so the page and the look-ahead never ask twice. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     @Synchronized
     fun base(m: Media): kotlinx.coroutines.Deferred<Details> {
         val now = System.currentTimeMillis()
-        bases.get(m.key)?.let { (t, job) -> if (!job.isCancelled && now - t < TTL) return job }
+        bases.get(m.key)?.let { (t, job) ->
+            val failed = job.isCompleted && job.getCompletionExceptionOrNull() != null
+            if (!job.isCancelled && !failed && now - t < TTL) return job
+        }
         val job = scope.async { if (m.kind == Kind.SERIES) Repo.api.seriesDetails(m) else Repo.api.movieDetails(m) }
         bases.put(m.key, now to job)
+        job.invokeOnCompletion { cause ->
+            if (cause != null) synchronized(this@Prefetch) {
+                if (bases.get(m.key)?.second === job) bases.remove(m.key)
+            }
+        }
         return job
     }
 
     fun put(m: Media, d: Details) { full.put(m.key, System.currentTimeMillis() to d) }
+
+    @Synchronized
+    fun clear() {
+        pending?.cancel()
+        pending = null
+        bases.evictAll()
+        full.evictAll()
+    }
 
     @Volatile private var appCtx: android.content.Context? = null
     fun init(ctx: android.content.Context) { appCtx = ctx.applicationContext }
@@ -136,8 +154,19 @@ object Prefetch {
             // The page's pictures onto the disk too, so they show the moment the page opens.
             appCtx?.let { c ->
                 val loader = coil.Coil.imageLoader(c)
-                listOfNotNull(d.backdrop, d.poster).forEach { u ->
-                    loader.enqueue(coil.request.ImageRequest.Builder(c).data(u).memoryCachePolicy(coil.request.CachePolicy.DISABLED).build())
+                d.backdrop?.let { u ->
+                    loader.enqueue(
+                        coil.request.ImageRequest.Builder(c).data(u).size(1280, 720)
+                            .precision(coil.size.Precision.INEXACT)
+                            .memoryCachePolicy(coil.request.CachePolicy.DISABLED).build(),
+                    )
+                }
+                d.poster?.let { u ->
+                    loader.enqueue(
+                        coil.request.ImageRequest.Builder(c).data(u).size(342, 513)
+                            .precision(coil.size.Precision.INEXACT)
+                            .memoryCachePolicy(coil.request.CachePolicy.DISABLED).build(),
+                    )
                 }
             }
         }
@@ -239,16 +268,24 @@ fun DetailsScreen(act: Activity, m: Media) {
         }
     }
     var grabView by remember { mutableStateOf<android.view.TextureView?>(null) }
-    DisposableEffect(Unit) { onDispose { if (grabber.isInitialized()) grabber.value.release() } }
+    var grabSignal by remember { mutableStateOf<kotlinx.coroutines.CompletableDeferred<Boolean>?>(null) }
+    DisposableEffect(Unit) {
+        onDispose {
+            grabSignal?.complete(false)
+            if (grabber.isInitialized()) grabber.value.release()
+        }
+    }
 
     /** Opens the episode silently, seeks a little way in, and saves the first frame it shows. */
     suspend fun grab(e: Media): String? {
         val v = grabView ?: return null
         val g = grabber.value
         g.setVideoTextureView(v)
-        val first = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val first = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        grabSignal = first
         val l = object : androidx.media3.common.Player.Listener {
-            override fun onRenderedFirstFrame() { first.complete(Unit) }
+            override fun onRenderedFirstFrame() { first.complete(true) }
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) { first.complete(false) }
         }
         g.addListener(l)
         val t0 = System.currentTimeMillis()
@@ -258,12 +295,14 @@ fun DetailsScreen(act: Activity, m: Media) {
             g.seekTo(if (e.durationSec > 0) e.durationSec * 1000L * 3 / 10 else 600_000L)
             g.prepare()
             g.playWhenReady = true
-            kotlinx.coroutines.withTimeoutOrNull(35_000) { first.await() } ?: return null
+            val ok = kotlinx.coroutines.withTimeoutOrNull(35_000) { first.await() } == true
+            if (!ok) return null
             delay(150)
             val bmp = v.getBitmap(480, 270) ?: return null
             android.util.Log.i("Moky", "grab in ${System.currentTimeMillis() - t0} ms")
             Thumbs.save(act, e, bmp)
         } finally {
+            if (grabSignal === first) grabSignal = null
             g.removeListener(l)
             g.stop()
         }
@@ -308,6 +347,7 @@ fun DetailsScreen(act: Activity, m: Media) {
             if (e == Lifecycle.Event.ON_STOP) {
                 focusedEp = null; previewKey = null; if (preview.isInitialized()) preview.value.stop()
                 // A frame being grabbed lets go of its stream too (it is tried again later).
+                grabSignal?.complete(false)
                 if (grabber.isInitialized()) grabber.value.stop()
             }
         }
@@ -319,7 +359,7 @@ fun DetailsScreen(act: Activity, m: Media) {
         try {
             // A film: ask the server for the file right now, from the catalogue's own address (its first request takes
             // ~15 s, so by the time Play is pressed it is ready).
-            if (m.kind == Kind.MOVIE && m.ext.isNotBlank()) PlayerFactory.warm(Repo.url(m, prefs))
+            if (m.kind == Kind.MOVIE && m.ext.isNotBlank() && !Conn.lock.isLocked) PlayerFactory.warm(Repo.url(m, prefs))
             // Loaded ahead while the poster had the focus: the page opens complete at once.
             val ahead = Prefetch.ready(m)
             if (ahead != null) {
@@ -349,7 +389,7 @@ fun DetailsScreen(act: Activity, m: Media) {
                 // Never cut TMDB off: after 4 s the page opens with the provider's data and TMDB's replaces it when it arrives.
                 val enriched = async { warm?.join(); Tmdb.enrich(m, base) }
                 d = kotlinx.coroutines.withTimeoutOrNull(4000) { enriched.await() }?.also { tmdbDone = true; Prefetch.put(m, it) }
-                    ?: base.also { launch { d = enriched.await().also { Prefetch.put(m, it) }; tmdbDone = true } }
+                    ?: base.also { launch { runCatching { enriched.await() }.getOrNull()?.let { d = it; Prefetch.put(m, it) }; tmdbDone = true } }
             } else d = base.also { Prefetch.put(m, it) }
             val cont = prefs.continueList().firstOrNull { it.seriesId == m.id }
             if (cont != null) season = d!!.seasons.indexOfFirst { it.number == cont.season }.coerceAtLeast(0)
@@ -362,14 +402,17 @@ fun DetailsScreen(act: Activity, m: Media) {
     }
 
     val details = d
-    // Parental control: a title above the age limit (or with no rating) asks for the PIN; Back leaves the page.
+    // Parental control: block playback while age rating is unknown/pending or above the age limit.
     var unlocked by remember { mutableStateOf(false) }
+    val pendingGate = prefs.locked && !unlocked && details == null && !failed
     val blocked = prefs.locked && !unlocked && (details != null || failed) && !Certification.allowed(details?.age, prefs.ageLimit)
+    val canPlay = !prefs.locked || unlocked || (details != null && Certification.allowed(details.age, prefs.ageLimit))
     if (blocked) PinDialog(tr("المحتوى فوق الحد العمري، أدخل رمز PIN", "Above the age limit. Enter the PIN"), prefs.pin, onDismiss = { act.finish() }) { unlocked = true }
     // Warm the file up on the server while the page is open: its first request takes ~15 s, so by the time Play is
     // pressed (a film, or the episode the button will play) it is ready and starts at once.
     LaunchedEffect(details) {
         val dd = details ?: return@LaunchedEffect
+        if (Conn.lock.isLocked) return@LaunchedEffect
         val url = if (m.kind == Kind.MOVIE) Repo.url(if (dd.ext != null) m.copy(ext = dd.ext) else m, prefs)
         else {
             val eps = dd.seasons.flatMap { it.episodes }
@@ -393,18 +436,21 @@ fun DetailsScreen(act: Activity, m: Media) {
         Repo.items(m.kind).filter { it.categoryId == m.categoryId && it.key != m.key }
             .sortedByDescending { it.added }.take(24)
     }
-    // The trailer behind the page: only while the buttons hold the focus, and never while the player or a person is open.
-    val cands = remember(details?.trailer, details?.trailers) { (details?.trailers.orEmpty() + listOfNotNull(youtubeId(details?.trailer))).distinct() }
+    // The trailer behind the page: only while the buttons hold the focus, and never while the player, cast, similar or a person is open.
+    val cands = remember(details?.trailer, details?.trailers) {
+        (details?.trailers.orEmpty().mapNotNull(::youtubeId) + listOfNotNull(youtubeId(details?.trailer))).distinct()
+    }
     // Two ways of embedding per video, then the next video; the clip of the film itself when all fail.
     val tid = cands.getOrNull(trailerTry / 2)
     val trailerFailed = trailerTry / 2 >= cands.size
-    val trailerWanted = !blocked && prefs.autoTrailer && details != null && area == "buttons" && person == null && screenOn
+    val trailerWanted = !blocked && !pendingGate && !castOpen && !similarOpen && prefs.autoTrailer && details != null && area == "buttons" && person == null && screenOn
     LaunchedEffect(cands) { trailerTry = 0 }
     LaunchedEffect(trailerWanted, tid) {
         trailerPlaying = false
-        if (!trailerWanted) { trailerShow = false; return@LaunchedEffect }
+        trailerShow = false
+        if (!trailerWanted || tid == null) return@LaunchedEffect
         delay(maxOf(600L, prefs.trailerDelay * 1000L))
-        trailerShow = tid != null
+        trailerShow = true
     }
     val showY = trailerShow && !trailerFailed && tid != null
     // The trailer first plays in ExoPlayer from YouTube's own stream (hardware decoding, light on the TV);
@@ -412,8 +458,8 @@ fun DetailsScreen(act: Activity, m: Media) {
     var nativeFailed by remember(tid) { mutableStateOf(false) }
     var ytSrc by remember(tid) { mutableStateOf<YtStream.Src?>(null) }
     LaunchedEffect(tid, showY) {
-        if (!showY || tid == null || ytSrc != null || nativeFailed) return@LaunchedEffect
-        val s = YtStream.resolve(tid)
+        if (!showY || ytSrc != null || nativeFailed) return@LaunchedEffect
+        val s = YtStream.resolve(tid!!)
         // No stream, or sound wanted and YouTube gave this video no audio: YouTube's own player has it.
         if (s == null || (prefs.trailerSound && !s.hasSound)) nativeFailed = true else ytSrc = s
     }
@@ -456,13 +502,13 @@ fun DetailsScreen(act: Activity, m: Media) {
     val clip = remember { lazy { PlayerFactory.create(act, prefs, quick = true).apply { volume = 0f; repeatMode = androidx.media3.common.Player.REPEAT_MODE_ONE } } }
     var clipView by remember { mutableStateOf<android.view.TextureView?>(null) }
     DisposableEffect(Unit) { onDispose { if (clip.isInitialized()) clip.value.release() } }
-    LaunchedEffect(clipWanted) {
+    LaunchedEffect(clipWanted, clipView) {
         clipPlaying = false
-        if (!clipWanted) return@LaunchedEffect
+        val v = clipView
+        if (!clipWanted || v == null) return@LaunchedEffect
         delay(600)
         Conn.lock.lock()
         try {
-            val v = clipView ?: return@LaunchedEffect
             val p = clip.value
             p.setVideoTextureView(v)
             val l = object : androidx.media3.common.Player.Listener {
@@ -527,7 +573,7 @@ fun DetailsScreen(act: Activity, m: Media) {
               // a series keeps it at the top with the seasons and episodes under it.
               val film = m.kind != Kind.SERIES
               val screenH = with(androidx.compose.ui.platform.LocalDensity.current) { pageH.toDp() }
-              Box(Modifier.fillMaxWidth().then(if (film) Modifier.height(screenH) else Modifier)) {
+              Box(Modifier.fillMaxWidth().then(if (film && pageH > 0) Modifier.height(screenH) else if (film) Modifier.fillParentMaxHeight() else Modifier)) {
                 if (film) Box(
                     Modifier.align(Alignment.BottomStart).fillMaxWidth().height(screenH * 0.55f).alpha(hideA)
                         .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xE6070709)))),
@@ -624,15 +670,17 @@ fun DetailsScreen(act: Activity, m: Media) {
                                         PillButton(
                                             "${tr("متابعة من", "Resume from")} ${clock(pos)}", Modifier.focusRequester(playFocus),
                                             icon = Icons.Filled.PlayArrow, primary = true,
-                                        ) { Nav.play(act, movie, resume = true) }
-                                        PillButton(tr("من البداية", "Start over"), icon = Icons.Filled.Refresh) { Nav.play(act, movie) }
+                                        ) { if (canPlay) { Nav.markAllowed(movie.key); Nav.play(act, movie, resume = true) } }
+                                        PillButton(tr("من البداية", "Start over"), icon = Icons.Filled.Refresh) {
+                                            if (canPlay) { Nav.markAllowed(movie.key); Nav.play(act, movie) }
+                                        }
                                     } else {
                                         PillButton(tr("تشغيل", "Play"), Modifier.focusRequester(playFocus), icon = Icons.Filled.PlayArrow, primary = true) {
-                                            Nav.play(act, movie)
+                                            if (canPlay) { Nav.markAllowed(movie.key); Nav.play(act, movie) }
                                         }
                                     }
                                 } else {
-                                    val eps = details?.seasons?.flatMap { it.episodes }.orEmpty()
+                                    val eps = remember(details) { details?.seasons?.flatMap { it.episodes }.orEmpty() }
                                     val cont = remember(tick, details) { prefs.continueList().firstOrNull { it.seriesId == m.id } }
                                     val target = cont?.let { c -> eps.firstOrNull { it.id == c.id } } ?: eps.firstOrNull()
                                     PillButton(
@@ -640,7 +688,12 @@ fun DetailsScreen(act: Activity, m: Media) {
                                         else if (cont != null) "${tr("متابعة", "Continue")}  ${tr("الموسم", "S")}${target.season} · ${tr("الحلقة", "E")}${target.episode}"
                                         else "${tr("تشغيل", "Play")}  ${tr("الموسم", "S")}${target.season} · ${tr("الحلقة", "E")}${target.episode}",
                                         Modifier.focusRequester(playFocus), icon = Icons.Filled.PlayArrow, primary = true,
-                                    ) { target?.let { Nav.open(act, it, eps) } }
+                                    ) {
+                                        if (canPlay) target?.let {
+                                            eps.forEach { ep -> Nav.markAllowed(ep.key) }
+                                            Nav.open(act, it, eps)
+                                        }
+                                    }
                                 }
                                 details?.trailer?.let { t ->
                                     PillButton(tr("الإعلان", "Trailer"), iconRes = R.drawable.ic_movie) { openTrailer(act, t) }
@@ -711,7 +764,13 @@ fun DetailsScreen(act: Activity, m: Media) {
                                     tick = resumeTick,
                                     onFocus = { focusedEp = e },
                                     onBlur = { if (focusedEp?.key == e.key) focusedEp = null },
-                                ) { previewKey = null; Nav.open(act, e, all) }
+                                ) {
+                                    if (canPlay) {
+                                        previewKey = null
+                                        all.forEach { ep -> Nav.markAllowed(ep.key) }
+                                        Nav.open(act, e, all)
+                                    }
+                                }
                             }
                         }
                     }
@@ -734,7 +793,7 @@ fun DetailsScreen(act: Activity, m: Media) {
         if (castOpen && details != null) {
             val first = remember { FocusRequester() }
             LaunchedEffect(Unit) { delay(150); runCatching { first.requestFocus() } }
-            BackHandler(enabled = person == null) { castOpen = false }
+            BackHandler(enabled = person == null) { castOpen = false; runCatching { playFocus.requestFocus() } }
             Box(Modifier.fillMaxSize().background(C.bg)) {
                 BackdropImage(pageBg, strength = 1.25f)
                 Column(Modifier.padding(horizontal = 56.dp, vertical = 36.dp)) {
@@ -755,7 +814,7 @@ fun DetailsScreen(act: Activity, m: Media) {
         if (similarOpen) {
             val first = remember { FocusRequester() }
             LaunchedEffect(Unit) { delay(150); runCatching { first.requestFocus() } }
-            BackHandler { similarOpen = false }
+            BackHandler { similarOpen = false; runCatching { playFocus.requestFocus() } }
             Box(Modifier.fillMaxSize().background(C.bg)) {
                 BackdropImage(pageBg, strength = 1.25f)
                 Column(Modifier.padding(horizontal = 56.dp, vertical = 36.dp)) {
@@ -777,6 +836,7 @@ fun DetailsScreen(act: Activity, m: Media) {
                 }
             }
         }
+        if (blocked) Box(Modifier.fillMaxSize().background(C.bg))
         person?.let { PersonPanel(act, it) { person = null } }
     }
 }

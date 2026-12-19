@@ -26,8 +26,8 @@ android {
         applicationId = "tv.mazaj.player"
         minSdk = 23
         targetSdk = 34
-        versionCode = 38
-        versionName = "3.11.3"
+        versionCode = 40
+        versionName = "3.11.5"
     }
 
     buildTypes {

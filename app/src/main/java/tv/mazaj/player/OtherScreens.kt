@@ -133,8 +133,15 @@ private fun Key(text: String, modifier: Modifier = Modifier, compact: Boolean = 
 
 @Composable
 fun FavoritesScreen(act: Activity, prefs: Prefs) {
-    val favs = remember { prefs.favorites() }
-    val cont = remember { prefs.continueList() }
+    var tick by remember { mutableIntStateOf(0) }
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    androidx.compose.runtime.DisposableEffect(owner) {
+        val obs = androidx.lifecycle.LifecycleEventObserver { _, e -> if (e == androidx.lifecycle.Lifecycle.Event.ON_RESUME) tick++ }
+        owner.lifecycle.addObserver(obs)
+        onDispose { owner.lifecycle.removeObserver(obs) }
+    }
+    val favs = remember(tick) { prefs.favorites() }
+    val cont = remember(tick) { prefs.continueList() }
     if (favs.isEmpty() && cont.isEmpty()) {
         EmptyState(tr("قائمتك فاضية — اضغط مطولاً على أي فيلم أو قناة لإضافتها", "Your list is empty — long-press any title or channel to add it"))
         return
@@ -171,6 +178,9 @@ fun SettingsScreen(act: Activity, prefs: Prefs) {
     var tick by remember { mutableIntStateOf(0) }
     var pinAction by remember { mutableStateOf<PinAction?>(null) }
     var speed by remember { mutableStateOf<String?>(null) }
+    var testingSpeed by remember { mutableStateOf(false) }
+    var refreshing by remember { mutableStateOf(false) }
+    var cacheMb by remember { mutableStateOf<Long?>(null) }
     var account by remember { mutableStateOf<Account?>(null) }
     val scope = rememberCoroutineScope()
     val first = remember { FocusRequester() }
@@ -179,9 +189,13 @@ fun SettingsScreen(act: Activity, prefs: Prefs) {
         account = runCatching { withContext(Dispatchers.IO) { Repo.api.account() } }.getOrNull()
         account?.let { prefs.expires = it.expires; prefs.maxConnections = it.maxConnections }
     }
+    LaunchedEffect(tick) {
+        cacheMb = withContext(Dispatchers.IO) { PlayerFactory.cacheSize(act) / (1024 * 1024) }
+    }
     val buffers = listOf(10, 20, 30, 60, 120, 180, 300, 600)
     @Suppress("UNUSED_VARIABLE") val t = tick
 
+    Box(Modifier.fillMaxSize()) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 48.dp, end = 48.dp, bottom = 60.dp)) {
         item { Box(Modifier.padding(start = 0.dp)) { ScreenTitle(tr("الإعدادات", "Settings")) } }
         item {
@@ -226,7 +240,7 @@ fun SettingsScreen(act: Activity, prefs: Prefs) {
         item {
             tick.hashCode()
             val names = listOf(tr("صغير", "Small"), tr("متوسط", "Medium"), tr("كبير", "Large"))
-            SettingRow(tr("حجم الترجمة", "Subtitle size"), names[prefs.subSize], "") { prefs.subSize = (prefs.subSize + 1) % 3; tick++ }
+            SettingRow(tr("حجم الترجمة", "Subtitle size"), names[prefs.subSize.coerceIn(0, 2)], "") { prefs.subSize = (prefs.subSize + 1) % 3; tick++ }
         }
         item {
             tick.hashCode()
@@ -286,39 +300,33 @@ fun SettingsScreen(act: Activity, prefs: Prefs) {
                 if (prefs.pin.isEmpty()) toast(act, tr("اضبط رمز PIN أولاً", "Set a PIN first")) else pinAction = PinAction.LIMIT
             }
         }
-        item {
-            val a = pinAction ?: return@item
-            PinDialog(
-                title = if (a == PinAction.SET) tr("اختر رمزاً من 4 أرقام", "Choose a 4-digit PIN") else tr("أدخل رمز PIN", "Enter your PIN"),
-                expected = prefs.pin,
-                confirm = a == PinAction.SET || a == PinAction.NEWPIN,
-                onDismiss = { pinAction = null },
-            ) { pin ->
-                when (a) {
-                    PinAction.SET, PinAction.NEWPIN -> { prefs.pin = pin; pinAction = null }
-                    PinAction.CHANGE -> pinAction = PinAction.NEWPIN
-                    PinAction.BLOCK -> { prefs.blockOn = !prefs.blockOn; pinAction = null }
-                    PinAction.LIMIT -> {
-                        prefs.ageLimit = AGE_LIMITS[(AGE_LIMITS.indexOf(prefs.ageLimit).coerceAtLeast(0) + 1) % AGE_LIMITS.size]
-                        pinAction = null
-                    }
-                }
-                tick++
-            }
-        }
         item { Header(tr("الشبكة والمحتوى", "Network & content")) }
+        item {
+            tick.hashCode() // re-read after coming back from the servers screen
+            val hs = runCatching { Repo.api.hosts }.getOrDefault(prefs.hosts)
+            val cur = runCatching { Repo.api.base }.getOrDefault(prefs.server)
+            SettingRow(
+                tr("السيرفرات", "Servers"),
+                if (hs.size > 1) tr("${hs.size} سيرفرات · المستخدم رقم ${hs.indexOf(cur) + 1}", "${hs.size} servers · using #${hs.indexOf(cur) + 1}") else tr("سيرفر واحد", "One server"),
+                tr("أضف عناوين أخرى لاشتراكك؛ لو سيرفر وقع يحوّل البرنامج للي بعده لوحده", "Add your subscription's other addresses; if one server fails the app switches to the next by itself"),
+            ) { act.startActivity(Intent(act, ServersActivity::class.java)) }
+        }
         item {
             tick.hashCode() // re-read the values after a change
             SettingRow(
                 tr("اختبار سرعة الإنترنت", "Internet speed test"), speed ?: tr("اضغط للاختبار", "Press to test"),
                 tr("يحمّل من سيرفر الاشتراك نفسه ٨ ثواني. 4K يحتاج 25+، و FHD يحتاج 10+", "Downloads from your IPTV server for 8 s. 4K needs 25+, FHD 10+ Mbps"),
             ) {
+                if (testingSpeed) return@SettingRow
+                testingSpeed = true
                 speed = tr("جاري الاختبار…", "Testing…")
                 scope.launch {
-                    speed = runCatching { Repo.speedTest(prefs) }.fold(
-                        { String.format(java.util.Locale.US, "%.1f Mbps", it) },
-                        { tr("فشل الاختبار", "Test failed") },
-                    )
+                    try {
+                        speed = runCatching { Repo.speedTest(prefs) }.fold(
+                            { String.format(java.util.Locale.US, "%.1f Mbps", it) },
+                            { tr("فشل الاختبار", "Test failed") },
+                        )
+                    } finally { testingSpeed = false }
                 }
             }
         }
@@ -370,9 +378,9 @@ fun SettingsScreen(act: Activity, prefs: Prefs) {
         }
         item {
             tick.hashCode()
-            val mb = remember(tick) { PlayerFactory.cacheSize(act) / (1024 * 1024) }
+            val mbText = cacheMb?.let { "$it MB" } ?: "…"
             SettingRow(
-                tr("مسح الملفات المؤقتة", "Clear stored video"), "$mb MB",
+                tr("مسح الملفات المؤقتة", "Clear stored video"), mbText,
                 tr("الأفلام تُحمّل على التلفزيون وتُشغّل منه؛ تُمسح تلقائياً الأقدم أولاً عند 8 جيجا (أو ثلث المساحة الفارغة)", "Films download onto the TV and play from it; the oldest go first at 8 GB (or a third of the free space)"),
             ) {
                 // The size is read again once the files are really gone.
@@ -382,10 +390,14 @@ fun SettingsScreen(act: Activity, prefs: Prefs) {
         item {
             tick.hashCode() // re-read the values after a change
             SettingRow(tr("تحديث القوائم الآن", "Refresh lists now"), "", tr("يجيب القنوات والأفلام الجديدة من السيرفر", "Fetches new channels and titles from the server")) {
+                if (refreshing) return@SettingRow
+                refreshing = true
                 toast(act, tr("جاري التحديث…", "Refreshing…"))
                 scope.launch {
-                    val ok = runCatching { Repo.load(act, network = true) }.isSuccess
-                    toast(act, if (ok) tr("تم التحديث", "Updated") else tr("فشل التحديث", "Refresh failed"))
+                    try {
+                        val ok = runCatching { Repo.load(act, network = true) }.isSuccess
+                        toast(act, if (ok) tr("تم التحديث", "Updated") else tr("فشل التحديث", "Refresh failed"))
+                    } finally { refreshing = false }
                 }
             }
         }
@@ -399,6 +411,7 @@ fun SettingsScreen(act: Activity, prefs: Prefs) {
         item {
             tick.hashCode() // re-read the values after a change
             SettingRow(tr("تسجيل الخروج", "Sign out"), "", "") {
+                WatchNext.clear(act)
                 prefs.logout(); Repo.clearCache(act); Repo.reset()
                 act.startActivity(Intent(act, LoginActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
             }
@@ -406,6 +419,37 @@ fun SettingsScreen(act: Activity, prefs: Prefs) {
         item {
             Text("Moky IPTV Player ${BuildConfig.VERSION_NAME}", color = Color(0xFF55555F), fontSize = 14.sp, modifier = Modifier.padding(start = 48.dp, top = 24.dp))
         }
+    }
+    pinAction?.let { a ->
+        androidx.compose.runtime.key(a) {
+            PinDialog(
+                title = when (a) {
+                    PinAction.SET -> tr("اختر رمزاً من 4 أرقام", "Choose a 4-digit PIN")
+                    PinAction.NEWPIN -> tr("اختر رمزاً جديداً من 4 أرقام", "Choose a new 4-digit PIN")
+                    else -> tr("أدخل رمز PIN", "Enter your PIN")
+                },
+                expected = prefs.pin,
+                confirm = a == PinAction.SET || a == PinAction.NEWPIN,
+                onDismiss = { pinAction = null },
+            ) { pin ->
+                when (a) {
+                    PinAction.SET, PinAction.NEWPIN -> { prefs.pin = pin; pinAction = null }
+                    PinAction.CHANGE -> pinAction = PinAction.NEWPIN
+                    PinAction.BLOCK -> {
+                        val nowOn = !prefs.blockOn
+                        prefs.blockOn = nowOn
+                        if (nowOn) WatchNext.clear(act)
+                        pinAction = null
+                    }
+                    PinAction.LIMIT -> {
+                        prefs.ageLimit = AGE_LIMITS[(AGE_LIMITS.indexOf(prefs.ageLimit).coerceAtLeast(0) + 1) % AGE_LIMITS.size]
+                        pinAction = null
+                    }
+                }
+                tick++
+            }
+        }
+    }
     }
 }
 

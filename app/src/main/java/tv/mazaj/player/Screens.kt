@@ -48,7 +48,10 @@ class LoginActivity : BaseActivity() {
                 try {
                     val api = Xtream(s, u, pw)
                     val acc = withContext(Dispatchers.IO) { api.account() }
+                    // Signing in again with the same account keeps its other hosts.
+                    val keep = if (p.user == u) p.hosts.filter { it != api.base } else emptyList()
                     p.server = api.base
+                    p.hosts = listOf(api.base) + keep
                     p.user = u
                     p.pass = pw
                     p.expires = acc.expires

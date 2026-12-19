@@ -43,7 +43,7 @@ object YtStream {
     }
 
     private const val UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
-    private val http = OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
+    private val http = Http.client.newBuilder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
     @Volatile private var ready = false
     /** Stream URLs expire after a few hours: keep them 2 hours. */
     private val cache = ConcurrentHashMap<String, Pair<Long, Src>>()
@@ -91,7 +91,10 @@ object YtStream {
                 "yt $id -> ${video?.height ?: muxed?.height}p, audio ${audio?.format}, hls ${hls != null} (${info.audioStreams.size} audio: " +
                     info.audioStreams.joinToString { "${it.format}/${it.deliveryMethod}" } + ") in ${System.currentTimeMillis() - t0} ms",
             )
-            src?.also { cache[id] = System.currentTimeMillis() to it }
+            src?.also {
+                if (cache.size > 100) cache.clear()
+                cache[id] = System.currentTimeMillis() to it
+            }
         }.onFailure { android.util.Log.w("Moky", "yt $id: $it") }.getOrNull()
     }
 
@@ -109,7 +112,7 @@ object YtStream {
             !sound -> v
             src.audio != null -> MergingMediaSource(v, f.createMediaSource(MediaItem.fromUri(src.audio)))
             src.muxed != null -> f.createMediaSource(MediaItem.fromUri(src.muxed))
-            src.hls != null -> androidx.media3.exoplayer.hls.HlsMediaSource.Factory(DefaultHttpDataSource.Factory().setUserAgent(UA))
+            src.hls != null -> androidx.media3.exoplayer.hls.HlsMediaSource.Factory(DefaultHttpDataSource.Factory().setUserAgent(UA).setAllowCrossProtocolRedirects(true))
                 .createMediaSource(MediaItem.fromUri(src.hls))
             else -> v
         }

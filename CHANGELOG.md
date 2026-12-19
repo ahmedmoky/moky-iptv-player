@@ -1,5 +1,30 @@
 # Moky IPTV - Changelog
 
+## 3.11.5 (versionCode 40) - 2026-12-19
+- Several hosts for one subscription: Settings > Servers lists them, tests each one (time to answer, or "not working"), adds new ones (several at once), moves one to the top, deletes, or picks the one to use.
+- Automatic switch: lists, guide and info calls try the other hosts when the one in use fails; during playback, from the second error (or when the film download gives up) the app checks the host and moves to the next that works, at the same position. The host that worked is used on the next launch.
+- Films stored on the TV are named by their path, so the same film on another host keeps its stored part. Films stored by older versions keep their stored part too.
+- A host that refuses a film (403/404) is given up after 3 tries instead of 20, so the switch to another host takes about 40 s instead of minutes.
+
+## 3.11.4 (versionCode 39) - 2026-12-19
+- Home screen: the film download now really stops in the background (the player's read-ahead used to start it again) and starts again at once when you come back. A piece whose file was closed by a stopped download is reopened instead of failing with ClosedChannelException.
+- Faster startup and poster loading:
+  - Unified all 7 separate `OkHttpClient` instances into one shared `Http.client` (shared connection pool, `maxRequestsPerHost = 16`, `maxRequests = 64`), letting TV grids download up to 16 posters in parallel instead of 5.
+  - Preload cached catalog from disk in `App.onCreate()` before the first frame finishes (protected by a `Mutex`), switched `Repo.readCompact()` to a zero-split TSV reader, run 4K indexing in parallel per catalog, and cached `Prefs` lists in memory.
+  - Explicitly sized Coil `ImageRequest`s (`240×360` for poster cards, `420×236` for wide cards, `1280×720` for backdrops) with `Precision.INEXACT`, `bitmapFactoryMaxParallelism(4)`, and 20% memory cache.
+  - Accelerated TMDB poster lookups: await `posters.tsv` load first (auto-compacting duplicates), deduplicate in-flight requests per title, raise concurrency to 12, cap poster-card search to 2 quick queries, skip unnecessary coroutines when cached/disabled, debounce fast scrolling (`50 ms`), and prefetch visible + upcoming posters in parallel on Home and Catalog screens.
+- Disk playback (`DiskPrefetch`) and player stability:
+  - Fixed two deadlocks in `DiskReadSource.read()` during refill (now checks `feed.failed` and the 45 s stall timeout inside the refill loop, and caps `refillBytes()` under `aheadCap`).
+  - Made `Film` piece file handles thread-safe (`Piece` wrapper) to prevent `ClosedChannelException`, cut ranges before deleting in `dropBefore()`, closed file handles in `DiskPrefetch.release()`, joined download thread before deleting in `drop()`, fixed HTTP 200 skip corruption, handled HTTP 416, fixed `indexNeed()` when opening mid-file, reset `moovEnd`/`patches` across URIs, and only stripped `stss` after validating the rebuilt keyframe table.
+  - Stopped `DiskPrefetch` on `ON_STOP`, replaced `view.postDelayed` retry callbacks with cancellable coroutine `retryJob`, added `RoutingDataSource` so switching between `.mp4` and `.m3u8` episodes works seamlessly, fixed `seek()` before duration loads, auto-cleared transient `status` banners ("Intro skipped"), wired button focus tooltips (`hint`), and fixed focus trapping on empty side panels.
+- Parental control and details page:
+  - Closed PIN bypasses: blocked playback while movie details are still loading, enforced PIN in `PlayerActivity` for unverified / external / Watch Next launches (with safe `Nav.mediaOrNull`), hid blocked titles behind a dark scrim, and stopped publishing titles to Android TV Watch Next while parental lock is enabled.
+  - Stopped caching failed `Prefetch.base()` requests for 30 minutes, stopped background trailers behind "See full cast" and "More like this", fixed `clipWanted` waiting for `clipView`, completed `grab()` immediately on error or `ON_STOP` so `Conn.lock` is not held for 35 s, avoided `PlayerFactory.warm()` racing with `Conn.lock`, and sanitized TMDB trailer IDs via `youtubeId()` with thread-safe `AtomicBoolean` flags.
+- Xtream, Repo, UI, TV Guide and Settings fixes:
+  - URL-encoded `user`/`pass` in stream URLs, preserved server subpaths and IPv6 hosts in `Xtream.normalize()`, treated `exp_date = "0"` as Unlimited, and deduplicated category/stream IDs to prevent Compose duplicate-key crashes.
+  - Prevented one failing Xtream endpoint from failing the entire `Repo.load()`, cleared all session caches and Watch Next on sign-out, preserved language across `logout()` (fixed `defaultsv` reset), and cleared `pos_*`/`dur_*`/`seen_*` keys in `clearHistory()`.
+  - Restored the "Continue watching" row on Home with `ON_RESUME` refresh, fixed Catalog initial focus jumping off "Continue watching" to "All", fixed Live TV favorites/EPG updates and synchronous preview stop before fullscreen, allowed scrolling left back in time in TV Guide and parsed timezone-less XMLTV timestamps, moved `PinDialog` outside `SettingsScreen`'s `LazyColumn` with proper `NEWPIN` title, added in-progress guards to speed test and manual refresh, moved disk I/O off the Main thread in Settings/ParentsGuide/Thumbs, fixed `Tmdb.preferAr` race and exact birthday age calculation.
+
 ## 3.9.3 (versionCode 24) - 2026-11-29, published
 - Details page opens filled in: while a poster has the focus for about half a second, its details (the provider's and TMDB's) load in the background, so OK opens the page complete instead of "Loading details…" with an empty poster for 2-6 s (seen in the user's video). Kept in memory for 30 minutes. When OK is pressed faster than that, the poster box shows the same poster the card showed instead of an empty frame.
 - Buffer default 600 s (600 added to the Buffer list), applied once also to TVs that already have Moky; their other settings are not touched this time. The real buffer is still capped by the TV's memory (about 96 MB).

@@ -18,7 +18,8 @@ object WatchNext {
     private fun idOf(m: Media) = if (m.kind == Kind.EPISODE && m.seriesId.isNotEmpty()) "series_${m.seriesId}" else m.key
 
     /** Call whenever a position is saved. Adds or updates the row, or removes it when the title is finished. */
-    fun update(ctx: Context, m: Media, pos: Long, dur: Long) {
+    fun update(ctx: Context, m: Media, pos: Long, dur: Long, locked: Boolean = false) {
+        if (locked) return
         if (m.kind != Kind.MOVIE && m.kind != Kind.EPISODE) return
         if (dur <= 0) return
         val app = ctx.applicationContext

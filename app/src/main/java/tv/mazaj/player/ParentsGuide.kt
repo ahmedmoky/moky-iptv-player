@@ -22,7 +22,7 @@ object ParentsGuide {
     private const val MODEL = "command-a-03-2025"
     private val CATS = listOf("sex", "violence", "drugs", "language", "scary")
 
-    private val http = OkHttpClient.Builder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).build()
+    private val http = Http.client.newBuilder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).build()
     private var dir: java.io.File? = null
     private val mem = HashMap<String, Map<String, Int>>()
     fun init(ctx: android.content.Context) { dir = ctx.cacheDir.resolve("guide").also { it.mkdirs() } }
@@ -37,11 +37,11 @@ object ParentsGuide {
     suspend fun classify(id: String, name: String, year: String, plot: String, genre: String, age: Int?, hints: List<String>): Map<String, Int>? {
         if (!enabled || id.isBlank()) return null
         synchronized(mem) { mem[id] }?.let { return it }
-        val f = dir?.resolve("$id.json")
-        if (f != null && f.exists() && System.currentTimeMillis() - f.lastModified() < 90L * 86400_000) {
-            runCatching { parse(JSONObject(f.readText())) }.getOrNull()?.let { synchronized(mem) { mem[id] = it }; return it }
-        }
         return withContext(Dispatchers.IO) {
+            val f = dir?.resolve("$id.json")
+            if (f != null && f.exists() && System.currentTimeMillis() - f.lastModified() < 90L * 86400_000) {
+                runCatching { parse(JSONObject(f.readText())) }.getOrNull()?.let { synchronized(mem) { mem[id] = it }; return@withContext it }
+            }
             runCatching {
                 val prompt = """
                     Rate the content of this title for a parents' guide, like the one on IMDb.
@@ -68,9 +68,18 @@ object ParentsGuide {
                 http.newCall(req).execute().use { r ->
                     if (!r.isSuccessful) { android.util.Log.w("Moky", "guide ${r.code}"); return@runCatching null }
                     val text = JSONObject(r.body!!.string()).getJSONObject("message").getJSONArray("content").getJSONObject(0).getString("text")
-                    val o = JSONObject(text.substring(text.indexOf('{'), text.lastIndexOf('}') + 1))
+                    val a = text.indexOf('{')
+                    val z = text.lastIndexOf('}')
+                    if (a < 0 || z < a) return@runCatching null
+                    val o = JSONObject(text.substring(a, z + 1))
                     val res = parse(o)
-                    runCatching { f?.writeText(o.toString()) }
+                    runCatching {
+                        f?.let { target ->
+                            val tmp = java.io.File(target.path + ".part")
+                            tmp.writeText(o.toString())
+                            if (!tmp.renameTo(target)) { target.delete(); if (!tmp.renameTo(target)) tmp.delete() }
+                        }
+                    }
                     synchronized(mem) { mem[id] = res }
                     res
                 }

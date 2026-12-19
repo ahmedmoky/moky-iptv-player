@@ -28,13 +28,19 @@ fun youtubeId(s: String?): String? {
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun TrailerLayer(id: String, sound: Boolean, variant: Int, modifier: Modifier = Modifier, onPlaying: () -> Unit, onFail: () -> Unit) {
+    val safeId = remember(id) { youtubeId(id) ?: return@remember "" }
+    if (safeId.isEmpty()) {
+        LaunchedEffect(id) { onFail() }
+        return
+    }
     val playing = rememberUpdatedState(onPlaying)
     val failed = rememberUpdatedState(onFail)
-    val started = remember { BooleanArray(2) }
-    val once = rememberUpdatedState<() -> Unit> { if (!started[1]) { started[1] = true; failed.value() } }
-    LaunchedEffect(id) {
+    val startedPlaying = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val failedOnce = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val once = rememberUpdatedState<() -> Unit> { if (failedOnce.compareAndSet(false, true)) failed.value() }
+    LaunchedEffect(safeId) {
         delay(9_000)
-        if (!started[0]) once.value()
+        if (!startedPlaying.get()) once.value()
     }
     AndroidView(
         modifier = modifier,
@@ -51,17 +57,17 @@ fun TrailerLayer(id: String, sound: Boolean, variant: Int, modifier: Modifier = 
                 webChromeClient = WebChromeClient()
                 webViewClient = WebViewClient()
                 addJavascriptInterface(object {
-                    @JavascriptInterface fun playing() { started[0] = true; web.post { playing.value() } }
-                    @JavascriptInterface fun error(code: Int) { android.util.Log.w("Moky", "trailer $id error $code"); web.post { once.value() } }
-                    @JavascriptInterface fun state(code: Int) { android.util.Log.i("Moky", "trailer $id state $code") }
+                    @JavascriptInterface fun playing() { startedPlaying.set(true); web.post { playing.value() } }
+                    @JavascriptInterface fun error(code: Int) { android.util.Log.w("Moky", "trailer $safeId error $code"); web.post { once.value() } }
+                    @JavascriptInterface fun state(code: Int) { android.util.Log.i("Moky", "trailer $safeId state $code") }
                 }, "Moky")
                 val html = """
                     <html><body style="margin:0;background:#000;overflow:hidden">
                     <div id="p" style="position:fixed;inset:0"></div>
                     <script src="https://www.youtube.com/iframe_api"></script>
                     <script>
-                    function onYouTubeIframeAPIReady(){new YT.Player('p',{width:'100%',height:'100%',videoId:'$id',
-                      ${if (variant == 0) "" else "host:'https://www.youtube-nocookie.com',"}playerVars:{origin:'${if (variant == 0) "https://moky.app" else "https://www.youtube-nocookie.com"}',autoplay:1,mute:1,controls:0,rel:0,modestbranding:1,playsinline:1,iv_load_policy:3,disablekb:1,fs:0,loop:1,playlist:'$id'},
+                    function onYouTubeIframeAPIReady(){new YT.Player('p',{width:'100%',height:'100%',videoId:'$safeId',
+                      ${if (variant == 0) "" else "host:'https://www.youtube-nocookie.com',"}playerVars:{origin:'${if (variant == 0) "https://moky.app" else "https://www.youtube-nocookie.com"}',autoplay:1,mute:1,controls:0,rel:0,modestbranding:1,playsinline:1,iv_load_policy:3,disablekb:1,fs:0,loop:1,playlist:'$safeId'},
                       events:{onReady:function(e){e.target.mute();e.target.playVideo();},
                               onStateChange:function(e){Moky.state(e.data);if(e.data==1){${if (sound) "e.target.unMute();" else ""}Moky.playing();}},
                               onError:function(e){Moky.error(e.data);}}});}
